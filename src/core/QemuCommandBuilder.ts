@@ -1073,6 +1073,19 @@ export class QemuCommandBuilder {
   }
 
   /**
+   * Add VirtIO PCI tablet input device for ultra-low-latency absolute pointer
+   * delivery (MSI-X virtqueue, zero 125 Hz USB HID polling lag).
+   *
+   * Supported natively by Linux kernels (`virtio_input`) and Windows with `vioinput`.
+   *
+   * @returns this for method chaining
+   */
+  addVirtioTablet (): this {
+    this.args.push('-device', 'virtio-tablet-pci')
+    return this
+  }
+
+  /**
    * Add USB keyboard device.
    *
    * @returns this for method chaining

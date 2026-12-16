@@ -2795,13 +2795,19 @@ export class VMLifecycle {
       this.debug.log('info', 'Intel HDA audio device enabled')
     }
 
-    // USB tablet for absolute mouse positioning
-    // Default to true for Windows VMs
+    // Absolute pointer device:
+    // - Linux VMs: use virtio-tablet-pci (MSI-X virtqueue, <0.2ms latency, no 125Hz USB HID polling/queue backup)
+    // - Windows VMs: use usb-tablet so WinPE installer and pre-driver boot always have a working pointer
     const isWindowsOS = config.os.toLowerCase().includes('windows')
-    const enableUsbTablet = config.enableUsbTablet ?? qemuConfig?.enableUsbTablet ?? isWindowsOS
+    const enableUsbTablet = config.enableUsbTablet ?? qemuConfig?.enableUsbTablet ?? true
     if (enableUsbTablet) {
-      builder.addUsbTablet()
-      this.debug.log('info', 'USB tablet device enabled for absolute mouse positioning')
+      if (isWindowsOS) {
+        builder.addUsbTablet()
+        this.debug.log('info', 'USB tablet device enabled for Windows absolute mouse positioning')
+      } else {
+        builder.addVirtioTablet()
+        this.debug.log('info', 'VirtIO PCI tablet device enabled for zero-polling low-latency mouse input')
+      }
     }
 
     // ===========================================================================
