@@ -9,6 +9,7 @@
   ],
   "scripts": {
     "build": "tsc && tsc-alias",
+    "typecheck": "tsc --noEmit",
     "dev": "ts-node -r tsconfig-paths/register src/index.ts",
     "test": "jest",
     "test:watch": "jest --watch",

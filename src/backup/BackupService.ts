@@ -391,6 +391,29 @@ export class BackupService extends EventEmitter {
       resolvedChains = await this.verifyIncrementalChain(metadata, options)
     }
 
+    // Track pre-existing targets renamed aside for multi-disk atomic rollback.
+    // On failure at disk i > 0, all previously overwritten disks 0..i are restored
+    // and newly created files are removed so the VM is never left split-brained.
+    const rollbackEntries: Array<{ targetPath: string; preRestorePath: string | null }> = []
+
+    const stagePreRestoreBackup = async (targetPath: string): Promise<void> => {
+      if (metadata.disks.length <= 1) return
+      let exists = false
+      try {
+        await stat(targetPath)
+        exists = true
+      } catch {
+        exists = false
+      }
+      if (exists) {
+        const preRestorePath = `${targetPath}.prerestore.${Date.now()}.bak`
+        await this.durableRename(targetPath, preRestorePath)
+        rollbackEntries.push({ targetPath, preRestorePath })
+      } else {
+        rollbackEntries.push({ targetPath, preRestorePath: null })
+      }
+    }
+
     try {
       for (let i = 0; i < metadata.disks.length; i++) {
         const sourceDisk = metadata.disks[i]
@@ -427,6 +450,7 @@ export class BackupService extends EventEmitter {
             // overwrite guard applies to the target we are writing.
             await this.assertOverwriteAllowed(targetPath, options)
             await mkdir(dirname(targetPath), { recursive: true })
+            await stagePreRestoreBackup(targetPath)
             await this.imageLock.runExclusive(this.imageKey(targetPath), async () => {
               const tmpPath = `${targetPath}.restore.tmp`
               await this.safeUnlink(tmpPath)
@@ -444,6 +468,7 @@ export class BackupService extends EventEmitter {
           // FULL/INCREMENTAL: the overwrite guard applies to the target file.
           await this.assertOverwriteAllowed(targetPath, options)
           await mkdir(dirname(targetPath), { recursive: true })
+          await stagePreRestoreBackup(targetPath)
           // For an INCREMENTAL overlay, pass the full re-rooted backing chain
           // resolved by the pre-flight so restoreDiskFile can materialize a
           // correctly-chained set of temp overlays before convert.
@@ -454,7 +479,27 @@ export class BackupService extends EventEmitter {
 
         this.debug.log(`Restored disk ${i + 1}/${metadata.disks.length}: ${restoredDiskPaths[restoredDiskPaths.length - 1]}`)
       }
+
+      // All disks succeeded: discard pre-restore rollback backups.
+      for (const entry of rollbackEntries) {
+        if (entry.preRestorePath) {
+          await this.safeUnlink(entry.preRestorePath)
+        }
+      }
     } catch (error) {
+      // Roll back any already-restored disks in reverse order.
+      for (let j = rollbackEntries.length - 1; j >= 0; j--) {
+        const entry = rollbackEntries[j]
+        try {
+          if (entry.preRestorePath) {
+            await this.durableRename(entry.preRestorePath, entry.targetPath)
+          } else {
+            await this.safeUnlink(entry.targetPath)
+          }
+        } catch (rbErr) {
+          this.debug.log('warn', `Failed to roll back disk ${entry.targetPath}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`)
+        }
+      }
       if (error instanceof BackupError) throw error
       throw new BackupError(
         BackupErrorCode.OPERATION_FAILED,
