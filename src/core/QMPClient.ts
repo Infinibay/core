@@ -60,6 +60,11 @@ interface PendingCommand<T = unknown> {
  * ```
  */
 export class QMPClient extends EventEmitter {
+  /** Max time to wait for a graceful socket close before forcing teardown. */
+  private static readonly DISCONNECT_TIMEOUT_MS = 5000
+  /** Maximum buffered incoming bytes before aborting the connection (DoS guard). */
+  private static readonly MAX_BUFFER_BYTES = 16 * 1024 * 1024
+
   private socket: net.Socket | null = null
   private connected: boolean = false
   private socketPath: string
@@ -105,6 +110,8 @@ export class QMPClient extends EventEmitter {
     this.debug.log(`Connecting to ${this.socketPath}`)
 
     return new Promise((resolve, reject) => {
+      let settled = false
+
       // Named greeting handler so it can be removed on EVERY exit path (it is a
       // once-listener, but a failed connect/reconnect that never fires the
       // greeting would otherwise leak the handler + its captured closure on the
@@ -116,17 +123,24 @@ export class QMPClient extends EventEmitter {
           this.connected = true
           this.reconnectAttempts = 0
           this.debug.log('Connected and ready')
+          settled = true
           resolve()
         } catch (err) {
           this.cleanup()
-          reject(err)
+          if (!settled) {
+            settled = true
+            reject(err)
+          }
         }
       }
 
       const timeout = setTimeout(() => {
         this.off('_greeting', onGreeting)
         this.cleanup()
-        reject(new Error(`Connection timeout after ${this.options.connectTimeout}ms`))
+        if (!settled) {
+          settled = true
+          reject(new Error(`Connection timeout after ${this.options.connectTimeout}ms`))
+        }
       }, this.options.connectTimeout)
 
       // L233: a reconnect (or any second connect()) overwrites this.socket. The previous
@@ -141,13 +155,18 @@ export class QMPClient extends EventEmitter {
 
       this.socket = net.createConnection(this.socketPath)
 
-      this.socket.once('error', (err: NodeJS.ErrnoException) => {
-        clearTimeout(timeout)
-        this.off('_greeting', onGreeting)
-        this.cleanup()
+      // Persistent error listener so post-connect socket errors (EPIPE/ECONNRESET)
+      // never become uncaught EventEmitter errors that crash the Node process.
+      this.socket.on('error', (err: NodeJS.ErrnoException) => {
         const message = this.getErrorMessage(err)
         this.debug.log('error', message)
-        reject(new Error(message))
+        if (!settled) {
+          settled = true
+          clearTimeout(timeout)
+          this.off('_greeting', onGreeting)
+          this.cleanup()
+          reject(new Error(message))
+        }
       })
 
       this.socket.once('connect', () => {
@@ -195,15 +214,22 @@ export class QMPClient extends EventEmitter {
     }
 
     return new Promise((resolve) => {
-      if (this.socket) {
-        this.socket.once('close', () => {
-          this.cleanup()
-          resolve()
-        })
-        this.socket.end()
-      } else {
+      if (!this.socket) {
+        resolve()
+        return
+      }
+      let settled = false
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        this.cleanup()
         resolve()
       }
+      const timer = setTimeout(finish, QMPClient.DISCONNECT_TIMEOUT_MS)
+      timer.unref?.()
+      this.socket.once('close', finish)
+      this.socket.end()
     })
   }
 
@@ -561,6 +587,19 @@ export class QMPClient extends EventEmitter {
    * Handles incoming data from the socket
    */
   private handleData (data: Buffer): void {
+    if (Buffer.byteLength(this.buffer, 'utf8') + data.length > QMPClient.MAX_BUFFER_BYTES) {
+      const err = new Error(`QMP receive buffer exceeded maximum size (${QMPClient.MAX_BUFFER_BYTES} bytes)`)
+      this.debug.log('error', err.message)
+      this.buffer = ''
+      for (const [id, pending] of this.pendingCommands) {
+        clearTimeout(pending.timeout)
+        pending.reject(err)
+        this.pendingCommands.delete(id)
+      }
+      this.socket?.destroy()
+      return
+    }
+
     this.buffer += data.toString('utf-8')
 
     // QMP uses line-delimited JSON

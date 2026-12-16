@@ -15,9 +15,17 @@ import type { OverlaySelfIdentity } from './overlay.types'
 // =============================================================================
 
 /**
- * Display type for VM (SPICE or VNC)
+ * Display type for VM (SPICE, VNC, or InfiniGPU)
  */
-export type DisplayProtocol = 'spice' | 'vnc'
+export type DisplayProtocol = 'spice' | 'vnc' | 'infinigpu'
+
+/**
+ * GPU attachment mode for a VM:
+ * - 'none': Software/virtual display only (default)
+ * - 'vfio': Exclusive PCI passthrough via VFIO-PCI (1:1 GPU to VM)
+ * - 'shared': Shared GPU via InfiniGPU (virtio-vga-gl / egl-headless over DRM render node)
+ */
+export type GpuMode = 'none' | 'vfio' | 'shared'
 
 /**
  * Configuration for a single disk
@@ -127,14 +135,20 @@ export interface VMCreateConfig {
   disableSandbox?: boolean
   /** Optional MAC address (auto-generated if not provided) */
   macAddress?: string
-  /** Display type (spice or vnc) */
+  /** Display type (spice, vnc, or infinigpu) */
   displayType: DisplayProtocol
-  /** Display port (required for SPICE, display number for VNC) */
+  /** Display port (required for SPICE/InfiniGPU, display number for VNC) */
   displayPort: number
   /** Display password (optional) */
   displayPassword?: string
   /** Display listen address (default: 0.0.0.0) */
   displayAddr?: string
+  /** GPU attachment mode ('none' | 'vfio' | 'shared') */
+  gpuMode?: GpuMode
+  /** Host DRM render node path for shared GPU mode (e.g., '/dev/dri/renderD128') */
+  gpuRenderNode?: string
+  /** Enable VirGL Vulkan Venus + blob resources for shared GPU mode (default: false) */
+  gpuEnableVenus?: boolean
   /** GPU PCI address for passthrough (optional) */
   gpuPciAddress?: string
   /** GPU ROM file path (optional) */

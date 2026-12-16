@@ -54,6 +54,10 @@ const POST_FLUSH_DELAY_MS = 500
 /** Base chain name for forwarding VM traffic */
 const BASE_FORWARD_CHAIN = 'forward'
 
+/** Strict allowlists for nftables identifiers (prevent rule injection). */
+const TAP_DEVICE_NAME_RE = /^[A-Za-z0-9_.-]{1,15}$/
+const CHAIN_NAME_RE = /^[A-Za-z0-9_]{1,64}$/
+
 export interface NftablesServiceConfig {
   /** Whether to persist rules to disk after changes (default: true) */
   enablePersistence?: boolean
@@ -73,8 +77,8 @@ export interface NftablesServiceConfig {
 export class NftablesService {
   private executor: CommandExecutor
   private debug: Debugger
-  /** Cache of rule hashes per VM to detect changes */
-  private ruleHashCache: Map<string, string> = new Map()
+  /** Process-wide cache of rule hashes keyed by chainName to detect changes across all instances */
+  private static readonly ruleHashCache: Map<string, string> = new Map()
   /** Persistence handler for disk export/import */
   private persistence: NftablesPersistence
   /** Whether to persist rules to disk after changes */
@@ -283,6 +287,7 @@ export class NftablesService {
    * @throws Error if chain creation fails
    */
   async createVMChain (vmId: string, tapDeviceName: string): Promise<string> {
+    this.assertValidTapDeviceName(tapDeviceName)
     // Serialize chain + forward-jump mutations process-wide (same lock as applyRules)
     // so a concurrent attach/detach/cleanup on the same VM chain cannot interleave
     // with this create's list-then-add jump-rule sequence.
@@ -359,6 +364,7 @@ export class NftablesService {
     vmRules: FirewallRuleInput[],
     defaultAction: FirewallDefaultAction = 'drop'
   ): Promise<FirewallApplyResult> {
+    this.assertValidTapDeviceName(tapDeviceName)
     // Serialize all mutations to this VM's chain so a department-wide reapply cannot
     // interleave with a per-VM resync (or a concurrent removeVMChain), which would
     // otherwise yield duplicate/missing rules or a half-applied chain.
@@ -586,9 +592,10 @@ export class NftablesService {
    */
   async removeVMChain (vmId: string): Promise<void> {
     // Resolve the (non-invertible) chain name from the vmId and delegate, then drop
-    // the vmId-keyed rule-hash cache entry regardless of the removal outcome.
-    await this.removeVMChainByName(generateVMChainName(vmId))
-    this.ruleHashCache.delete(vmId)
+    // the chain-keyed rule-hash cache entry regardless of the removal outcome.
+    const chainName = generateVMChainName(vmId)
+    await this.removeVMChainByName(chainName)
+    NftablesService.ruleHashCache.delete(chainName)
   }
 
   /**
@@ -602,12 +609,14 @@ export class NftablesService {
    * @param chainName - The nftables chain name (e.g. from listChains())
    */
   async removeVMChainByName (chainName: string): Promise<void> {
+    this.assertValidChainName(chainName)
     // Same per-chain lock as applyRules — a remove must not interleave with an apply.
     return this.chainLock.runExclusive(chainName, () => this.removeVMChainByNameUnlocked(chainName))
   }
 
   private async removeVMChainByNameUnlocked (chainName: string): Promise<void> {
     this.debug.log(`Removing VM chain: ${chainName}`)
+    NftablesService.ruleHashCache.delete(chainName)
 
     try {
       // Step 1: Remove jump rules referencing this chain from the base forward chain
@@ -621,7 +630,8 @@ export class NftablesService {
         BASE_FORWARD_CHAIN
       ])
 
-      const verifyRegex = new RegExp(`jump\\s+${chainName}`, 'g')
+      const escapedChain = this.escapeRegex(chainName)
+      const verifyRegex = new RegExp(`jump\\s+${escapedChain}\\b`, 'g')
       const remainingJumps = verifyOutput.match(verifyRegex)
 
       if (remainingJumps && remainingJumps.length > 0) {
@@ -693,7 +703,8 @@ export class NftablesService {
             BASE_FORWARD_CHAIN
           ])
 
-          const handleRegex = new RegExp(`jump\\s+${chainName}.*#\\s*handle\\s+(\\d+)`, 'g')
+          const escapedChain = this.escapeRegex(chainName)
+          const handleRegex = new RegExp(`jump\\s+${escapedChain}\\b[^\\n]*#\\s*handle\\s+(\\d+)`, 'g')
           let match
           while ((match = handleRegex.exec(output)) !== null) {
             const handle = match[1]
@@ -742,6 +753,7 @@ export class NftablesService {
   private async flushVMRulesUnlocked (vmId: string): Promise<void> {
     const chainName = generateVMChainName(vmId)
     this.debug.log(`Flushing rules from chain: ${chainName}`)
+    NftablesService.ruleHashCache.delete(chainName)
 
     try {
       await this.exec([
@@ -814,6 +826,7 @@ export class NftablesService {
    * @returns true if chain exists
    */
   async chainExists (chainName: string): Promise<boolean> {
+    this.assertValidChainName(chainName)
     this.debug.log(`Checking if chain exists: ${chainName}`)
 
     // Quiet probe: absence is EXPECTED (boot, and the VM-start path before the chain
@@ -874,7 +887,7 @@ export class NftablesService {
       // skips re-applying, booting the VM with an empty chain that falls through to
       // the base forward `policy accept` — i.e. unrestricted L3. Invalidate the cache
       // here so the next applyRulesIfChanged() is forced to re-write the terminal drop.
-      this.ruleHashCache.delete(vmId)
+      NftablesService.ruleHashCache.delete(chainName)
       return chainName
     } catch (error) {
       const message = `Failed to ensure VM chain ${chainName}: ${error instanceof Error ? error.message : String(error)}`
@@ -894,6 +907,7 @@ export class NftablesService {
    * @param tapDeviceName - The TAP device name to route traffic from/to
    */
   async attachJumpRules (vmId: string, tapDeviceName: string): Promise<void> {
+    this.assertValidTapDeviceName(tapDeviceName)
     // Serialize forward-jump mutations for this VM chain (audit L102): without the
     // lock, two concurrent attaches (or an attach racing a detach/cleanup) list the
     // forward chain at the same time and both decide the jump is absent, appending
@@ -966,6 +980,7 @@ export class NftablesService {
     vmRules: FirewallRuleInput[],
     defaultAction: FirewallDefaultAction = 'drop'
   ): Promise<{ changed: boolean; result?: FirewallApplyResult }> {
+    this.assertValidTapDeviceName(tapDeviceName)
     // Resolve host bridge-conntrack capability BEFORE hashing (audit MF-5) so the hash
     // reflects whether the established/related rule will actually be folded in. Without
     // this, an instance that never called initialize() would hash WITH the ct-state rule
@@ -974,9 +989,9 @@ export class NftablesService {
     // The probe is memoized process-wide, so this is a no-op after the first call.
     await this.ensureBridgeConntrackSupport()
 
-    // Compute hash of the merged rules (including default established/related rule)
-    // AND the terminal posture — changing the policy must invalidate the cache.
-    // This ensures the hash matches the effective rule set applied by applyRules().
+    // Compute hash of the merged rules (including default established/related rule),
+    // the TAP device name, AND the terminal posture — changing any of them must
+    // invalidate the cache.
     const mergedRules = this.mergeRules(departmentRules, vmRules)
     // Mirror applyRulesUnlocked: only fold in the established/related rule when bridge
     // conntrack is available, so the cache hash matches the effective applied ruleset
@@ -984,8 +999,9 @@ export class NftablesService {
     if (NftablesService.bridgeConntrackSupported !== false) {
       mergedRules.push(this.getDefaultEstablishedRule())
     }
-    const newHash = this.hashRules(mergedRules, defaultAction)
-    const cachedHash = this.ruleHashCache.get(vmId)
+    const chainName = generateVMChainName(vmId)
+    const newHash = this.hashRules(mergedRules, tapDeviceName, defaultAction)
+    const cachedHash = NftablesService.ruleHashCache.get(chainName)
 
     if (cachedHash === newHash) {
       // FAIL-CLOSED (audit L86): never trust the in-memory hash over a vanished kernel
@@ -994,7 +1010,6 @@ export class NftablesService {
       // hit would skip the re-apply and boot the VM WITHOUT its terminal drop. Only
       // honor the hit when the chain genuinely exists in the kernel; otherwise fall
       // through and re-write the full ruleset (terminal drop included).
-      const chainName = generateVMChainName(vmId)
       if (await this.chainExists(chainName)) {
         this.debug.log(`Rules unchanged for VM ${vmId} (hash: ${newHash.substring(0, 8)}...), skipping apply`)
         return { changed: false }
@@ -1009,7 +1024,7 @@ export class NftablesService {
 
     // Update cache only on successful apply
     if (result.failedRules === 0) {
-      this.ruleHashCache.set(vmId, newHash)
+      NftablesService.ruleHashCache.set(chainName, newHash)
       this.debug.log(`Rules hash cached for VM ${vmId}`)
     }
 
@@ -1023,7 +1038,7 @@ export class NftablesService {
    * @param vmId - The VM identifier
    */
   clearRulesCache (vmId: string): void {
-    this.ruleHashCache.delete(vmId)
+    NftablesService.ruleHashCache.delete(generateVMChainName(vmId))
     this.debug.log(`Rules cache cleared for VM ${vmId}`)
   }
 
@@ -1050,14 +1065,43 @@ export class NftablesService {
   }
 
   /**
-   * Computes a SHA-256 hash of the firewall rules plus the terminal posture.
+   * Computes a SHA-256 hash of the firewall rules, TAP device name, and terminal posture.
    * Rules are sorted by priority before hashing for consistent results.
    */
-  private hashRules (rules: FirewallRuleInput[], defaultAction: FirewallDefaultAction = 'drop'): string {
+  private hashRules (
+    rules: FirewallRuleInput[],
+    tapDeviceName: string,
+    defaultAction: FirewallDefaultAction = 'drop'
+  ): string {
     // Sort by priority to ensure consistent hash regardless of input order
     const sorted = [...rules].sort((a, b) => a.priority - b.priority)
-    const serialized = JSON.stringify({ defaultAction, rules: sorted })
+    const serialized = JSON.stringify({ tapDeviceName, defaultAction, rules: sorted })
     return createHash('sha256').update(serialized).digest('hex')
+  }
+
+  /** Validates a TAP interface name before interpolating into nft commands. */
+  private assertValidTapDeviceName (tapDeviceName: string): void {
+    if (typeof tapDeviceName !== 'string' || !TAP_DEVICE_NAME_RE.test(tapDeviceName)) {
+      throw this.wrapError(
+        new Error(`Invalid TAP device name: "${String(tapDeviceName)}" (must match ${TAP_DEVICE_NAME_RE.source})`),
+        NftablesErrorCode.RULE_INVALID
+      )
+    }
+  }
+
+  /** Validates an nftables chain name before interpolating into nft commands or regexes. */
+  private assertValidChainName (chainName: string): void {
+    if (typeof chainName !== 'string' || !CHAIN_NAME_RE.test(chainName)) {
+      throw this.wrapError(
+        new Error(`Invalid chain name: "${String(chainName)}" (must match ${CHAIN_NAME_RE.source})`),
+        NftablesErrorCode.RULE_INVALID
+      )
+    }
+  }
+
+  /** Escapes regex metacharacters in a literal string. */
+  private escapeRegex (value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   }
 
   /**
@@ -1261,8 +1305,7 @@ export class NftablesService {
     tapDeviceName: string,
     chainName: string
   ): boolean {
-    const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const re = new RegExp(`${direction}\\s+"?${esc(tapDeviceName)}"?\\s+jump\\s+${esc(chainName)}\\b`)
+    const re = new RegExp(`${direction}\\s+"?${this.escapeRegex(tapDeviceName)}"?\\s+jump\\s+${this.escapeRegex(chainName)}\\b`)
     return re.test(forwardText)
   }
 
@@ -1285,7 +1328,8 @@ export class NftablesService {
 
       // Find and delete rules that jump to this chain
       // Format: ... jump vm_abc123 # handle 42 (handle is at end of line in nft -a output)
-      const handleRegex = new RegExp(`jump\\s+${chainName}.*#\\s*handle\\s+(\\d+)`, 'g')
+      const escapedChain = this.escapeRegex(chainName)
+      const handleRegex = new RegExp(`jump\\s+${escapedChain}\\b[^\\n]*#\\s*handle\\s+(\\d+)`, 'g')
       let match
       const matches: string[] = []
 
@@ -1396,6 +1440,33 @@ export class NftablesService {
    * IN and OUT. This MUST stay consistent with the backend's conflict detection so
    * an override suppresses exactly the department rule(s) it actually conflicts with.
    */
+  private normalizeSubnetMask (mask?: string | null): string | null {
+    if (!mask) return null
+    const trimmed = mask.trim()
+    if (trimmed.length === 0) return null
+    const numeric = parseInt(trimmed, 10)
+    if (!Number.isNaN(numeric) && trimmed === numeric.toString() && numeric >= 0 && numeric <= 32) {
+      return trimmed
+    }
+    if (trimmed.includes('.')) {
+      const octets = trimmed.split('.').map(o => parseInt(o, 10))
+      if (octets.length === 4 && octets.every(o => !Number.isNaN(o) && o >= 0 && o <= 255)) {
+        let bits = 0
+        for (const octet of octets) {
+          let n = octet
+          while (n > 0) {
+            // eslint-disable-next-line no-bitwise
+            bits += n & 1
+            // eslint-disable-next-line no-bitwise
+            n >>= 1
+          }
+        }
+        return bits.toString()
+      }
+    }
+    return trimmed
+  }
+
   private rulesTargetSameTraffic (a: FirewallRuleInput, b: FirewallRuleInput): boolean {
     const protocolMatch = (a.protocol || 'all').toLowerCase() === (b.protocol || 'all').toLowerCase()
     const directionMatch = a.direction === b.direction || a.direction === 'INOUT' || b.direction === 'INOUT'
@@ -1406,7 +1477,9 @@ export class NftablesService {
       (a.dstPortEnd ?? null) === (b.dstPortEnd ?? null)
     const ipMatch =
       (a.srcIpAddr ?? null) === (b.srcIpAddr ?? null) &&
-      (a.dstIpAddr ?? null) === (b.dstIpAddr ?? null)
+      this.normalizeSubnetMask(a.srcIpMask) === this.normalizeSubnetMask(b.srcIpMask) &&
+      (a.dstIpAddr ?? null) === (b.dstIpAddr ?? null) &&
+      this.normalizeSubnetMask(a.dstIpMask) === this.normalizeSubnetMask(b.dstIpMask)
     return protocolMatch && directionMatch && portMatch && ipMatch
   }
 

@@ -64,6 +64,9 @@ export class OverlayManager {
   /** Per-department peer underlay IPs, for computing the ingress filter UNION across
    *  every department realized on this node (the ingress table is node-global). */
   private readonly deptPeerHostIps = new Map<string, string[]>()
+  /** Per-department active WireGuard peer public keys, for pruning stale/revoked peers
+   *  from the node-global `infiwg` interface without evicting other departments' peers. */
+  private readonly deptPeerWgKeys = new Map<string, Set<string>>()
 
   constructor (
     /** This node's overlay identity. Undefined ⇒ host is not overlay-capable and
@@ -226,8 +229,12 @@ export class OverlayManager {
         this.debug.log(`destroySegment dept=${deptId}: ${dev} already absent`)
       }
     })
-    // Drop this dept from the ingress union and recompute (node-global lock).
+    // Drop this dept from the ingress union and WG peer tracking (node-global locks).
     await this.refreshIngressUnion(deptId, undefined)
+    await this.globalLock.runExclusive(WG_LOCK_KEY, async () => {
+      this.deptPeerWgKeys.delete(deptId)
+      await this.pruneStaleWgPeers()
+    })
   }
 
   // ---------------------------------------------------------------------------
@@ -340,18 +347,30 @@ export class OverlayManager {
    * duplicate all-zeros entries.
    */
   private async applyPeers (deptId: string, dev: string, peers: OverlayPeer[]): Promise<void> {
-    // WireGuard peer set (node-global infiwg). allowed-ips = the peer's VTEP /32.
+    // Validate peer parameters upfront before mutating WireGuard state.
     for (const p of peers) {
       this.assertValidIPv4(p.vtepIp, 'peer vtepIp')
       if (!p.wgPubKey || /\s/.test(p.wgPubKey)) throw new Error(`Invalid peer wgPubKey for node ${p.nodeId}`)
       if (!p.wgEndpoint || /\s/.test(p.wgEndpoint)) throw new Error(`Invalid peer wgEndpoint for node ${p.nodeId}`)
-      await this.executor.execute('wg', [
-        'set', OVERLAY_WG_INTERFACE,
-        'peer', p.wgPubKey,
-        'endpoint', p.wgEndpoint,
-        'allowed-ips', `${p.vtepIp}/32`
-      ])
     }
+
+    // WireGuard peer set (node-global infiwg). allowed-ips = the peer's VTEP /32.
+    // Serialized under WG_LOCK_KEY so concurrent department updates cannot race
+    // while diffing and pruning stale/revoked peers.
+    await this.globalLock.runExclusive(WG_LOCK_KEY, async () => {
+      this.deptPeerWgKeys.set(deptId, new Set(peers.map((p) => p.wgPubKey)))
+
+      for (const p of peers) {
+        await this.executor.execute('wg', [
+          'set', OVERLAY_WG_INTERFACE,
+          'peer', p.wgPubKey,
+          'endpoint', p.wgEndpoint,
+          'allowed-ips', `${p.vtepIp}/32`
+        ])
+      }
+
+      await this.pruneStaleWgPeers()
+    })
 
     // Optional belt-and-suspenders underlay ingress filter (node-global UNION).
     await this.refreshIngressUnion(deptId, peers)
@@ -368,6 +387,46 @@ export class OverlayManager {
     for (const dst of desired) {
       if (!current.has(dst)) {
         await this.executor.execute('bridge', ['fdb', 'append', '00:00:00:00:00:00', 'dev', dev, 'dst', dst])
+      }
+    }
+  }
+
+  /**
+   * Diffs live `wg show infiwg peers` against the active peer union across all
+   * departments on this node and removes any stale/revoked peers.
+   * Caller MUST hold `WG_LOCK_KEY`.
+   */
+  private async pruneStaleWgPeers (): Promise<void> {
+    if (!(await this.deviceExists(OVERLAY_WG_INTERFACE))) return
+
+    let output: string
+    try {
+      output = await this.executor.execute('wg', ['show', OVERLAY_WG_INTERFACE, 'peers'], { expectNonZeroExit: true })
+    } catch (err) {
+      this.debug.log('warn', `Failed to list WireGuard peers on ${OVERLAY_WG_INTERFACE}: ${err instanceof Error ? err.message : String(err)}`)
+      return
+    }
+
+    const activeKeys = new Set<string>()
+    for (const keys of this.deptPeerWgKeys.values()) {
+      for (const key of keys) activeKeys.add(key)
+    }
+
+    const liveKeys = output
+      .split(/\s+/)
+      .map((k) => k.trim())
+      .filter((k) => k.length > 0)
+
+    for (const liveKey of liveKeys) {
+      if (!activeKeys.has(liveKey)) {
+        this.debug.log(`Removing stale/revoked WireGuard peer ${liveKey} from ${OVERLAY_WG_INTERFACE}`)
+        await this.executor.execute(
+          'wg',
+          ['set', OVERLAY_WG_INTERFACE, 'peer', liveKey, 'remove'],
+          { expectNonZeroExit: true }
+        ).catch((err) => {
+          this.debug.log('warn', `Failed to remove stale WireGuard peer ${liveKey}: ${err instanceof Error ? err.message : String(err)}`)
+        })
       }
     }
   }

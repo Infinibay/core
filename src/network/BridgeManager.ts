@@ -32,9 +32,9 @@ export class BridgeManager {
   }
 
   /** Validates a bridge/interface name; throws on anything outside the safe charset. */
-  private assertValidBridgeName (bridgeName: string): void {
-    if (!IFNAME_RE.test(bridgeName)) {
-      throw new Error(`Invalid bridge name: "${bridgeName}" (must match ${IFNAME_RE})`)
+  private assertValidBridgeName (bridgeName: string, label: string = 'bridge name'): void {
+    if (typeof bridgeName !== 'string' || !IFNAME_RE.test(bridgeName)) {
+      throw new Error(`Invalid ${label}: "${String(bridgeName)}" (must match ${IFNAME_RE})`)
     }
   }
 
@@ -55,6 +55,7 @@ export class BridgeManager {
    * @returns true if bridge exists, false otherwise
    */
   async exists (bridgeName: string): Promise<boolean> {
+    this.assertValidBridgeName(bridgeName)
     this.debug.log(`Checking if bridge exists: ${bridgeName}`)
 
     try {
@@ -108,6 +109,7 @@ export class BridgeManager {
    * @param bridgeName - The bridge name
    */
   async disableChecksumOffloading (bridgeName: string): Promise<void> {
+    this.assertValidBridgeName(bridgeName)
     this.debug.log(`Disabling checksum offloading for bridge ${bridgeName}`)
 
     try {
@@ -125,6 +127,7 @@ export class BridgeManager {
    * @throws Error if destruction fails (but handles non-existent bridges gracefully)
    */
   async destroy (bridgeName: string): Promise<void> {
+    this.assertValidBridgeName(bridgeName)
     this.debug.log(`Destroying bridge: ${bridgeName}`)
 
     try {
@@ -155,6 +158,8 @@ export class BridgeManager {
    * @throws Error if bridge doesn't exist or attachment fails
    */
   async addInterface (bridgeName: string, interfaceName: string): Promise<void> {
+    this.assertValidBridgeName(bridgeName)
+    this.assertValidBridgeName(interfaceName, 'interface name')
     this.debug.log(`Adding interface ${interfaceName} to bridge ${bridgeName}`)
 
     // Verify bridge exists
@@ -181,6 +186,8 @@ export class BridgeManager {
    * @throws Error if removal fails (but handles non-existent interfaces gracefully)
    */
   async removeInterface (bridgeName: string, interfaceName: string): Promise<void> {
+    this.assertValidBridgeName(bridgeName)
+    this.assertValidBridgeName(interfaceName, 'interface name')
     this.debug.log(`Removing interface ${interfaceName} from bridge ${bridgeName}`)
 
     try {
@@ -205,6 +212,7 @@ export class BridgeManager {
    * @returns Array of interface names attached to the bridge
    */
   async listInterfaces (bridgeName: string): Promise<string[]> {
+    this.assertValidBridgeName(bridgeName)
     this.debug.log(`Listing interfaces on bridge ${bridgeName}`)
 
     try {
@@ -294,6 +302,7 @@ export class BridgeManager {
    * @returns Array of IP addresses with CIDR notation
    */
   async getIPs (bridgeName: string): Promise<string[]> {
+    this.assertValidBridgeName(bridgeName)
     this.debug.log(`Getting IPs for bridge ${bridgeName}`)
 
     try {

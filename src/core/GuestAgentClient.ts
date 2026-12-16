@@ -44,6 +44,8 @@ const DEFAULT_OPTIONS: Required<GuestAgentClientOptions> = {
 export class GuestAgentClient {
   /** Max time to wait for a graceful socket close before forcing teardown. */
   private static readonly DISCONNECT_TIMEOUT_MS = 3000
+  /** Maximum buffered incoming bytes before aborting the connection (DoS guard). */
+  private static readonly MAX_BUFFER_BYTES = 16 * 1024 * 1024
   private socket: net.Socket | null = null
   private connected = false
   private socketPath: string
@@ -65,25 +67,38 @@ export class GuestAgentClient {
     this.debug.log(`Connecting to QGA socket ${this.socketPath}`)
 
     return new Promise((resolve, reject) => {
+      let settled = false
       const timeout = setTimeout(() => {
         this.cleanup()
-        reject(new Error(`QGA connection timeout after ${this.options.connectTimeout}ms`))
+        if (!settled) {
+          settled = true
+          reject(new Error(`QGA connection timeout after ${this.options.connectTimeout}ms`))
+        }
       }, this.options.connectTimeout)
 
       const sock = net.createConnection(this.socketPath)
       this.socket = sock
 
-      sock.once('error', (err: NodeJS.ErrnoException) => {
-        clearTimeout(timeout)
-        this.cleanup()
-        reject(new Error(`QGA socket error: ${err.message}`))
+      // Persistent error listener so post-connect socket errors (EPIPE/ECONNRESET)
+      // never become uncaught EventEmitter errors that crash the Node process.
+      sock.on('error', (err: NodeJS.ErrnoException) => {
+        this.debug.log('error', `QGA socket error: ${err.message}`)
+        if (!settled) {
+          settled = true
+          clearTimeout(timeout)
+          this.cleanup()
+          reject(new Error(`QGA socket error: ${err.message}`))
+        }
       })
 
       sock.once('connect', () => {
         clearTimeout(timeout)
         this.connected = true
         this.debug.log('QGA socket connected')
-        resolve()
+        if (!settled) {
+          settled = true
+          resolve()
+        }
       })
 
       sock.on('data', (data: Buffer) => this.handleData(data))
@@ -302,6 +317,19 @@ export class GuestAgentClient {
   }
 
   private handleData (data: Buffer): void {
+    if (Buffer.byteLength(this.buffer, 'utf8') + data.length > GuestAgentClient.MAX_BUFFER_BYTES) {
+      const err = new Error(`QGA receive buffer exceeded maximum size (${GuestAgentClient.MAX_BUFFER_BYTES} bytes)`)
+      this.debug.log('error', err.message)
+      this.buffer = ''
+      for (const [id, pending] of this.pendingCommands) {
+        clearTimeout(pending.timeout)
+        pending.reject(err)
+        this.pendingCommands.delete(id)
+      }
+      this.socket?.destroy()
+      return
+    }
+
     this.buffer += data.toString('utf-8')
 
     let newlineIndex: number

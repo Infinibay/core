@@ -133,7 +133,7 @@ export type CacheMode = 'none' | 'writeback' | 'writethrough' | 'directsync' | '
 /**
  * Display type for graphics output
  */
-export type DisplayType = 'spice' | 'vnc' | 'none'
+export type DisplayType = 'spice' | 'vnc' | 'infinigpu' | 'none'
 
 /**
  * VGA type for QEMU -vga option
@@ -152,6 +152,7 @@ export type BootDevice = 'c' | 'd' | 'n'
 export interface MachineOptions {
   accel?: string
   kernelIrqchip?: string
+  memoryBackend?: string
 }
 
 /**
@@ -197,6 +198,22 @@ export interface VncOptions {
   display: number
   addr: string
   password?: boolean
+}
+
+/**
+ * Options for VirtIO GPU GL (shared GPU / InfiniGPU)
+ */
+export interface VirtioGpuGlOptions {
+  /** Host DRM render node path (e.g., '/dev/dri/renderD128') */
+  renderNode: string
+  /** Enable Vulkan Venus and blob resources on virtio-vga-gl (default: false) */
+  enableVenus?: boolean
+  /** Host GL display backend: 'egl-headless' (default) or 'dbus' */
+  displayBackend?: 'egl-headless' | 'dbus'
+  /** Optional D-Bus address when displayBackend is 'dbus' */
+  dbusAddr?: string
+  /** Optional host memory size in MB for virtio-vga-gl (e.g., 256) */
+  hostmemMB?: number
 }
 
 /**

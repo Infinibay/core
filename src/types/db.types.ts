@@ -110,6 +110,10 @@ export interface MachineConfigUpdate {
   graphicHost?: string | null
   /** Assigned GPU PCI bus address */
   assignedGpuBus?: string | null
+  /** GPU attachment mode ('none' | 'vfio' | 'shared') */
+  gpuMode?: string | null
+  /** Host DRM render node path for shared GPU mode */
+  gpuRenderNode?: string | null
   // QEMU configuration fields
   /** Network bridge name (e.g., 'virbr0') */
   bridge?: string | null
@@ -243,6 +247,10 @@ export interface ExtendedMachineConfigurationRecord extends MachineConfiguration
   graphicHost: string | null
   /** Assigned GPU PCI bus address */
   assignedGpuBus: string | null
+  /** GPU attachment mode ('none' | 'vfio' | 'shared') */
+  gpuMode?: string | null
+  /** Host DRM render node path for shared GPU mode */
+  gpuRenderNode?: string | null
   // QEMU configuration fields
   /** Network bridge name (e.g., 'virbr0') */
   bridge: string | null

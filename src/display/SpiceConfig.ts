@@ -5,7 +5,7 @@
 
 import * as fs from 'fs'
 import { Debugger } from '../utils/debug'
-import { assertSafeOptionValue, assertSafePath } from '../utils/qemuArgSafety'
+import { assertSafeOptionValue, assertSafePath, redactSecrets } from '../utils/qemuArgSafety'
 import {
   SpiceConfigOptions,
   DisplayValidationResult,
@@ -190,10 +190,11 @@ export class SpiceConfig {
     if (!validation.valid) {
       // Use the first validation error's code for the thrown error
       const primaryErrorCode = validation.validationErrors[0]?.code ?? DisplayErrorCode.INVALID_PORT
+      const { password: _omittedPassword, ...safeOptions } = options
       const error = new DisplayError(
         primaryErrorCode,
         `SPICE configuration validation failed: ${validation.errors.join(', ')}`,
-        { options, errors: validation.errors, validationErrors: validation.validationErrors }
+        { options: safeOptions, errors: validation.errors, validationErrors: validation.validationErrors }
       )
       this.debug.log(`Validation failed: ${validation.errors.join(', ')}`)
       throw error
@@ -314,7 +315,7 @@ export class SpiceConfig {
     // They are managed by QemuCommandBuilder.addSpice() using ensureVirtioSerial() to prevent
     // duplicate virtio-serial-pci controllers when multiple channels are configured.
 
-    this.debug.log(`Generated optimized SPICE args: ${args.join(' ')}`)
+    this.debug.log(`Generated optimized SPICE args: ${redactSecrets(args.join(' '))}`)
 
     return {
       args,

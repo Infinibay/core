@@ -205,6 +205,30 @@ export interface VncConfigOptions {
 }
 
 /**
+ * Configuration options for InfiniGPU shared GPU display
+ */
+export interface InfiniGpuConfigOptions {
+  /** Transport/fallback SPICE port (5900-65535) */
+  port: number
+  /** Listen address (default: 127.0.0.1) */
+  addr?: string
+  /** Authentication password (optional; delivered via QMP when omitted) */
+  password?: string
+  /** Disable ticket-based authentication (only valid on loopback) */
+  disableTicketing?: boolean
+  /** Enable SPICE guest agent for copy/paste via virtio-serial (default: true) */
+  enableAgent?: boolean
+  /** Host DRM render node path (e.g., '/dev/dri/renderD128') */
+  renderNode?: string
+  /** Enable Vulkan Venus + blob resources on virtio-vga-gl (default: false) */
+  enableVenus?: boolean
+  /** Display backend ('egl-headless' default, or 'dbus' for out-of-process capture) */
+  displayBackend?: 'egl-headless' | 'dbus'
+  /** Optional D-Bus address when displayBackend is 'dbus' */
+  dbusAddr?: string
+}
+
+/**
  * Structured validation error with code and message
  */
 export interface ValidationError {

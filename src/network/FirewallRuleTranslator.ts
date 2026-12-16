@@ -60,6 +60,9 @@ type RuleAction = 'ACCEPT' | 'DROP' | 'REJECT'
 /** Supported protocol type derived from SUPPORTED_PROTOCOLS constant */
 type SupportedProtocol = typeof SUPPORTED_PROTOCOLS[number]
 
+/** Linux interface name allowlist (max 15 chars, prevents nftables rule injection). */
+const TAP_DEVICE_NAME_RE = /^[A-Za-z0-9_.-]{1,15}$/
+
 export class FirewallRuleTranslator {
   /** Static logger for translator warnings and diagnostics */
   private static debug = new Debugger('firewall-translator')
@@ -75,7 +78,8 @@ export class FirewallRuleTranslator {
    * @throws Error if rule is invalid or unsupported
    */
   static translateToTokens (rule: FirewallRuleInput, tapDeviceName: string): NftablesRuleTokens {
-    // Validate rule before translation
+    // Validate tapDeviceName and rule before translation
+    this.validateTapDeviceName(tapDeviceName, rule.id)
     this.validateRule(rule)
 
     const tokens: NftablesRuleTokens = []
@@ -142,14 +146,26 @@ export class FirewallRuleTranslator {
    * @returns Array of tokens for interface matching
    * @throws Error if direction is not IN or OUT
    */
+  static validateTapDeviceName (tapDeviceName: string, ruleId?: string): void {
+    if (typeof tapDeviceName !== 'string' || !TAP_DEVICE_NAME_RE.test(tapDeviceName)) {
+      throw this.createError(
+        NftablesErrorCode.RULE_INVALID,
+        `Invalid TAP device name: "${String(tapDeviceName)}" (must match ${TAP_DEVICE_NAME_RE.source})`,
+        ruleId
+      )
+    }
+  }
+
   static translateDirectionToTokens (direction: RuleDirection, tapDeviceName: string): NftablesRuleTokens {
+    this.validateTapDeviceName(tapDeviceName)
+    const quotedTap = `"${tapDeviceName}"`
     switch (direction) {
       case 'IN':
         // Traffic going TO the VM (output through TAP interface)
-        return ['oifname', tapDeviceName]
+        return ['oifname', quotedTap]
       case 'OUT':
         // Traffic coming FROM the VM (input from TAP interface)
-        return ['iifname', tapDeviceName]
+        return ['iifname', quotedTap]
       default:
         // This should never happen if validateRule and NftablesService work correctly
         throw this.createError(
@@ -430,10 +446,10 @@ export class FirewallRuleTranslator {
     // Validate port values
     const validatePort = (port: number | undefined | null, name: string) => {
       if (port !== undefined && port !== null) {
-        if (port < 0 || port > 65535) {
+        if (!Number.isInteger(port) || port < 0 || port > 65535) {
           throw this.createError(
             NftablesErrorCode.INVALID_PORT_RANGE,
-            `${name} port out of range: ${port} (must be 0-65535)`,
+            `${name} port invalid: ${port} (must be an integer 0-65535)`,
             rule.id
           )
         }

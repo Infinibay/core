@@ -4,6 +4,16 @@ import { Debugger } from './debug'
 const log = new Debugger('process-identity')
 
 /**
+ * Matches `token` inside `/proc/<pid>/cmdline` on identifier boundaries so a
+ * short VM name like `vm-1` cannot falsely match `vm-10` or `vm-1-extra`.
+ */
+function cmdlineMatchesToken (cmdline: string, token: string): boolean {
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const re = new RegExp(`(?:^|[^A-Za-z0-9_-])${escaped}(?:$|[^A-Za-z0-9_-])`)
+  return re.test(cmdline)
+}
+
+/**
  * Process-identity and lifecycle helpers shared by VMLifecycle, HealthMonitor
  * and EventHandler so that "is this PID really our VM?" and "is this PID alive?"
  * have ONE implementation with identical, fail-closed semantics everywhere.
@@ -39,7 +49,7 @@ export function pidBelongsToVM (pid: number, token: string): boolean {
     // /proc/<pid>/cmdline is NUL-delimited; normalize to spaces for matching.
     const cmdline = raw.toString('utf8').replace(/\0/g, ' ')
     const looksLikeQemu = cmdline.includes('qemu-system')
-    const matchesVM = cmdline.includes(token)
+    const matchesVM = cmdlineMatchesToken(cmdline, token)
     if (!looksLikeQemu || !matchesVM) {
       log.warn(`pidBelongsToVM: PID ${pid} does not match this VM (qemu=${looksLikeQemu}, token='${token}' matched=${matchesVM}) - refusing to signal it`)
       return false
@@ -94,7 +104,7 @@ export function pidIdentityState (pid: number, token: string): PidIdentityState 
     // /proc/<pid>/cmdline is NUL-delimited; normalize to spaces for matching.
     const cmdline = raw.toString('utf8').replace(/\0/g, ' ')
     const looksLikeQemu = cmdline.includes('qemu-system')
-    const matchesVM = cmdline.includes(token)
+    const matchesVM = cmdlineMatchesToken(cmdline, token)
     if (looksLikeQemu && matchesVM) {
       return 'match'
     }

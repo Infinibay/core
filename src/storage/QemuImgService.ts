@@ -11,6 +11,22 @@ import {
   StorageErrorCode
 } from '../types/storage.types'
 
+/** Strict allowlists for qcow2 `-o` sub-options (prevents option-splicing injection). */
+const ALLOWED_PREALLOCATION_MODES: ReadonlySet<string> = new Set([
+  'off',
+  'metadata',
+  'falloc',
+  'full'
+])
+
+const ALLOWED_CLUSTER_SIZES: ReadonlySet<string> = new Set([
+  '512',
+  '1024', '2048', '4096', '8192', '16384', '32768', '65536',
+  '131072', '262144', '524288', '1048576', '2097152',
+  '1k', '2k', '4k', '8k', '16k', '32k', '64k', '128k', '256k', '512k',
+  '1m', '2m'
+])
+
 /**
  * QemuImgService manages disk image operations using qemu-img.
  * Uses safe command execution via spawn (no shell concatenation).
@@ -70,15 +86,41 @@ export class QemuImgService {
       // Add optional qcow2-specific options
       if (format === 'qcow2') {
         const qcow2Options: string[] = []
-        if (clusterSize) {
-          qcow2Options.push(`cluster_size=${clusterSize}`)
+        if (clusterSize !== undefined) {
+          const normalizedCluster = String(clusterSize).trim().toLowerCase()
+          if (!ALLOWED_CLUSTER_SIZES.has(normalizedCluster)) {
+            throw new StorageError(
+              StorageErrorCode.COMMAND_FAILED,
+              `Invalid qcow2 clusterSize: "${clusterSize}" (must be a power of two between 512 and 2M)`,
+              path,
+              'qemu-img create'
+            )
+          }
+          qcow2Options.push(`cluster_size=${normalizedCluster}`)
         }
-        if (preallocation) {
+        if (preallocation !== undefined) {
+          if (!ALLOWED_PREALLOCATION_MODES.has(preallocation)) {
+            throw new StorageError(
+              StorageErrorCode.COMMAND_FAILED,
+              `Invalid qcow2 preallocation mode: "${preallocation}" (allowed: off, metadata, falloc, full)`,
+              path,
+              'qemu-img create'
+            )
+          }
           qcow2Options.push(`preallocation=${preallocation}`)
         }
         if (qcow2Options.length > 0) {
           args.push('-o', qcow2Options.join(','))
         }
+      }
+
+      if (!Number.isFinite(sizeGB) || !Number.isInteger(sizeGB) || sizeGB <= 0) {
+        throw new StorageError(
+          StorageErrorCode.INVALID_SIZE,
+          `Invalid size: ${sizeGB}GB. Size must be a positive integer.`,
+          path,
+          'qemu-img create'
+        )
       }
 
       args.push('--', path, `${sizeGB}G`)
@@ -212,10 +254,10 @@ export class QemuImgService {
   async resizeImage (path: string, newSizeGB: number): Promise<void> {
     this.debug.log(`Resizing image: ${path} to ${newSizeGB}GB`)
 
-    if (newSizeGB <= 0) {
+    if (!Number.isFinite(newSizeGB) || !Number.isInteger(newSizeGB) || newSizeGB <= 0) {
       throw new StorageError(
         StorageErrorCode.INVALID_SIZE,
-        `Invalid size: ${newSizeGB}GB. Size must be positive.`,
+        `Invalid size: ${newSizeGB}GB. Size must be a positive integer.`,
         path,
         'qemu-img resize'
       )

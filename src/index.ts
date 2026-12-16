@@ -29,6 +29,13 @@ export { SnapshotManager } from './storage/SnapshotManager'
 // Display classes
 export { SpiceConfig } from './display/SpiceConfig'
 export { VncConfig } from './display/VncConfig'
+export {
+  DisplayProvider,
+  DisplayProviderContext,
+  DisplayProviderResult,
+  SpiceDisplayProvider,
+  InfiniGpuDisplayProvider
+} from './display/DisplayProvider'
 
 // Sync classes
 export { StateSync } from './sync/StateSync'
@@ -51,6 +58,7 @@ export {
   NetworkOptions,
   SpiceOptions,
   VncOptions,
+  VirtioGpuGlOptions,
   QemuProcessOptions,
   // GPU Passthrough Types
   GpuPassthroughOptions,
@@ -167,6 +175,7 @@ export {
   DisplayErrorCode,
   SpiceConfigOptions,
   VncConfigOptions,
+  InfiniGpuConfigOptions,
   ValidationError,
   DisplayValidationResult,
   DisplayCommandArgs,
@@ -235,6 +244,7 @@ export {
 export {
   // Configuration types
   DisplayProtocol,
+  GpuMode,
   DiskConfig,
   VMCreateConfig,
   VMCreateResult,

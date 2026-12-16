@@ -25,6 +25,8 @@ export class QemuProcess {
   private pidFilePath: string | null = null
   private debug: Debugger
   private stopping: boolean = false
+  /** In-flight stop promise so concurrent stop() callers await completion. */
+  private stopPromise: Promise<void> | null = null
   /**
    * Explicit identity token override. Normally null — getIdentityToken() derives the
    * token from the pidfile/QMP-socket paths the command builder already embeds in the
@@ -181,11 +183,14 @@ export class QemuProcess {
     this.debug.log(`Full command: ${redactSecrets(`${actualCommand} ${actualArgs.join(' ')}`)}`)
 
     return new Promise((resolve, reject) => {
+      const MAX_STDERR_CHARS = 4096
       let stderrBuffer = ''
       let startCompleted = false
       let processExited = false
       let exitCode: number | null = null
       let exitSignal: NodeJS.Signals | null = null
+
+      const getTrimmedStderr = (): string => stderrBuffer.trim()
 
       const handleEarlyExit = () => {
         if (!startCompleted && processExited) {
@@ -196,8 +201,10 @@ export class QemuProcess {
             return
           }
 
-          const errorMsg = stderrBuffer
-            ? `VM ${this.vmId} exited during startup with code ${exitCode}, signal ${exitSignal}: ${stderrBuffer}`
+          startCompleted = true
+          const trimmedStderr = getTrimmedStderr()
+          const errorMsg = trimmedStderr
+            ? `VM ${this.vmId} exited during startup with code ${exitCode}, signal ${exitSignal}: ${trimmedStderr}`
             : `VM ${this.vmId} exited during startup with code ${exitCode}, signal ${exitSignal}`
           this.debug.log('error', errorMsg)
           reject(new Error(errorMsg))
@@ -223,6 +230,9 @@ export class QemuProcess {
       this.process.stderr?.on('data', (data) => {
         const str = data.toString()
         stderrBuffer += str
+        if (stderrBuffer.length > MAX_STDERR_CHARS) {
+          stderrBuffer = stderrBuffer.slice(-MAX_STDERR_CHARS)
+        }
         this.debug.log('stderr', str)
       })
 
@@ -239,10 +249,8 @@ export class QemuProcess {
         exitCode = code
         exitSignal = signal
         this.debug.log(`VM ${this.vmId} exited with code ${code}, signal ${signal}`)
-        if (stderrBuffer) {
-          this.debug.log('error', `VM ${this.vmId} stderr output:\n${stderrBuffer}`)
-        }
-        if (code === 0 && isDaemonized) {
+        const isExpectedDaemonFork = code === 0 && isDaemonized
+        if (isExpectedDaemonFork) {
           this.debug.log(`VM ${this.vmId} daemonize fork completed (parent exited with code 0)`)
         }
 
@@ -251,8 +259,19 @@ export class QemuProcess {
           this.process = null
           this.pid = null
         }
+      })
 
-        // Check for early exit during startup
+      // Use 'close' (fired after stdio pipes drain) so stderrBuffer contains
+      // QEMU's full diagnostic message before rejecting early-exit startups.
+      this.process.on('close', (code, signal) => {
+        processExited = true
+        exitCode = code
+        exitSignal = signal
+        const trimmedStderr = getTrimmedStderr()
+        const isExpectedDaemonFork = code === 0 && isDaemonized
+        if (trimmedStderr && (!isExpectedDaemonFork || !this.stopping)) {
+          this.debug.log('error', `VM ${this.vmId} stderr output:\n${trimmedStderr}`)
+        }
         handleEarlyExit()
       })
 
@@ -316,8 +335,11 @@ export class QemuProcess {
       const handleStartupError = (error: Error) => {
         if (startCompleted) return
         startCompleted = true
-        // Never leak the child we spawned if startup failed.
+        // Never leak the child (or daemonized QEMU) we spawned if startup failed.
         this.killSpawnedChild()
+        if (isDaemonized && pidfilePath) {
+          this.killDaemonizedOnStartupFailure(pidfilePath).catch(() => { /* best effort */ })
+        }
         reject(error)
       }
 
@@ -331,7 +353,7 @@ export class QemuProcess {
           if (isDaemonized && exitCode === 0) return false
           return true
         }
-        this.waitForQmpSocketWithEarlyExit(shouldCheckEarlyExit, stderrBuffer)
+        this.waitForQmpSocketWithEarlyExit(shouldCheckEarlyExit, getTrimmedStderr)
           .then(completeStart)
           .catch(handleStartupError)
       } else if (isDaemonized && pidfilePath) {
@@ -341,7 +363,7 @@ export class QemuProcess {
           .catch(handleStartupError)
       } else {
         // For non-daemonized without QMP, poll for process alive status
-        this.waitForProcessAliveWithEarlyExit(() => processExited, () => stderrBuffer)
+        this.waitForProcessAliveWithEarlyExit(() => processExited, getTrimmedStderr)
           .then(completeStart)
           .catch(handleStartupError)
       }
@@ -353,9 +375,9 @@ export class QemuProcess {
    * @param timeoutMs - Timeout in milliseconds before force kill
    */
   async stop (timeoutMs: number = 30000): Promise<void> {
-    if (this.stopping) {
-      this.debug.log(`VM ${this.vmId} stop already in progress`)
-      return
+    if (this.stopPromise) {
+      this.debug.log(`VM ${this.vmId} stop already in progress, awaiting completion`)
+      return this.stopPromise
     }
 
     if (!this.pid) {
@@ -366,64 +388,113 @@ export class QemuProcess {
     this.stopping = true
     this.debug.log(`Stopping VM ${this.vmId} (PID ${this.pid})`)
 
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(async () => {
-          this.debug.log('warn', `VM ${this.vmId} did not stop gracefully, force killing`)
-          try {
-            await this.forceKill()
-            resolve()
-          } catch (error) {
-            reject(error)
-          }
-        }, timeoutMs)
-
-        // Use .once() to prevent listener accumulation
-        if (this.process) {
-          this.process.once('exit', async () => {
+    const runStop = async (): Promise<void> => {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let settled = false
+          const finish = (err?: Error): void => {
+            if (settled) return
+            settled = true
             clearTimeout(timeout)
-            await this.cleanupPidFile()
-            this.debug.log(`VM ${this.vmId} stopped`)
-            resolve()
-          })
-
-          // Send SIGTERM for graceful shutdown
-          this.process.kill('SIGTERM')
-        } else {
-          // Process handle not available (daemonized, re-parented to init): we must
-          // signal the bare PID. H2: gate the SIGTERM on a /proc identity check so a
-          // recycled PID (now an unrelated host process) is never signalled. If it does
-          // not verify, skip the SIGTERM — the outer timeout still escalates to
-          // forceKill(), which fails closed on the same check.
-          const token = this.getIdentityToken()
-          if (token && pidBelongsToVM(this.pid!, token)) {
-            try {
-              process.kill(this.pid!, 'SIGTERM')
-            } catch (error) {
-              clearTimeout(timeout)
-              this.debug.log('warn', `Failed to send SIGTERM: ${(error as Error).message}`)
+            if (err) {
+              reject(err)
+            } else {
+              resolve()
             }
-          } else {
-            this.debug.log('warn', `VM ${this.vmId}: skipping SIGTERM to PID ${this.pid} — could not verify it is this VM's QEMU (PID-reuse guard); deferring to forceKill()`)
           }
 
-          // Poll for process exit. Only resolve if it actually exited; otherwise
-          // do nothing and let the outer timeout escalate to forceKill().
-          this.waitForProcessExit(timeoutMs)
-            .then(async (exited) => {
-              if (!exited) return // outer setTimeout will force kill
-              clearTimeout(timeout)
+          const timeout = setTimeout(async () => {
+            this.debug.log('warn', `VM ${this.vmId} did not stop gracefully, force killing`)
+            try {
+              await this.forceKill()
+              finish()
+            } catch (error) {
+              finish(error instanceof Error ? error : new Error(String(error)))
+            }
+          }, timeoutMs)
+
+          // Use .once() to prevent listener accumulation
+          if (this.process) {
+            this.process.once('exit', async () => {
               await this.cleanupPidFile()
               this.debug.log(`VM ${this.vmId} stopped`)
-              resolve()
+              finish()
             })
-            .catch(() => {
-              // Timeout will handle force kill
-            })
-        }
-      })
-    } finally {
-      this.stopping = false
+
+            // Send SIGTERM for graceful shutdown
+            this.process.kill('SIGTERM')
+          } else {
+            // Process handle not available (daemonized, re-parented to init): we must
+            // signal the bare PID. H2: gate the SIGTERM on a /proc identity check so a
+            // recycled PID (now an unrelated host process) is never signalled. If it does
+            // not verify, skip the SIGTERM — the outer timeout still escalates to
+            // forceKill(), which fails closed on the same check.
+            const token = this.getIdentityToken()
+            if (token && pidBelongsToVM(this.pid!, token)) {
+              try {
+                process.kill(this.pid!, 'SIGTERM')
+              } catch (error) {
+                const err = error as NodeJS.ErrnoException
+                if (err.code === 'ESRCH') {
+                  // Process already exited — clean up and resolve immediately.
+                  this.pid = null
+                  void this.cleanupPidFile().finally(() => {
+                    this.debug.log(`VM ${this.vmId} already stopped (ESRCH)`)
+                    finish()
+                  })
+                  return
+                }
+                // Do NOT clear the escalation timeout on non-ESRCH errors; let it
+                // escalate to forceKill() if waitForProcessExit does not observe exit.
+                this.debug.log('warn', `Failed to send SIGTERM: ${err.message}`)
+              }
+            } else {
+              this.debug.log('warn', `VM ${this.vmId}: skipping SIGTERM to PID ${this.pid} — could not verify it is this VM's QEMU (PID-reuse guard); deferring to forceKill()`)
+            }
+
+            // Poll for process exit. Only resolve if it actually exited; otherwise
+            // do nothing and let the outer timeout escalate to forceKill().
+            this.waitForProcessExit(timeoutMs)
+              .then(async (exited) => {
+                if (!exited) return // outer setTimeout will force kill
+                this.pid = null
+                await this.cleanupPidFile()
+                this.debug.log(`VM ${this.vmId} stopped`)
+                finish()
+              })
+              .catch(() => {
+                // Timeout will handle force kill
+              })
+          }
+        })
+      } finally {
+        this.stopping = false
+        this.stopPromise = null
+      }
+    }
+
+    this.stopPromise = runStop()
+    return this.stopPromise
+  }
+
+  /**
+   * Best-effort cleanup of a daemonized QEMU process if startup failed after
+   * the fork-parent exited and QEMU already wrote its pidfile. Identity-gated
+   * so a stale/recycled PID is never signalled.
+   */
+  private async killDaemonizedOnStartupFailure (pidfilePath: string): Promise<void> {
+    const token = this.getIdentityToken()
+    if (!token) return
+    try {
+      const content = await fsPromises.readFile(pidfilePath, 'utf-8')
+      const daemonPid = parseInt(content.trim(), 10)
+      if (!isNaN(daemonPid) && daemonPid > 0 && pidBelongsToVM(daemonPid, token)) {
+        this.debug.log('warn', `Startup failed for VM ${this.vmId}: killing orphaned daemonized QEMU PID ${daemonPid}`)
+        await forceKillProcess(daemonPid, token)
+        await this.cleanupPidFile()
+      }
+    } catch {
+      /* pidfile may not have been written yet — best effort */
     }
   }
 
@@ -544,7 +615,7 @@ export class QemuProcess {
    */
   private async waitForQmpSocketWithEarlyExit (
     hasExited: () => boolean,
-    stderrBuffer: string,
+    getStderr: () => string,
     timeoutMs: number = 5000
   ): Promise<void> {
     const startTime = Date.now()
@@ -553,7 +624,7 @@ export class QemuProcess {
     while (Date.now() - startTime < timeoutMs) {
       // Check for early exit
       if (hasExited()) {
-        throw new Error(`Process exited before QMP socket became available: ${stderrBuffer}`)
+        throw new Error(`Process exited before QMP socket became available: ${getStderr()}`)
       }
 
       try {
@@ -564,7 +635,12 @@ export class QemuProcess {
       }
     }
 
-    throw new Error(`QMP socket ${this.qmpSocketPath} not available after ${timeoutMs}ms`)
+    const stderr = getStderr()
+    throw new Error(
+      stderr
+        ? `QMP socket ${this.qmpSocketPath} not available after ${timeoutMs}ms: ${stderr}`
+        : `QMP socket ${this.qmpSocketPath} not available after ${timeoutMs}ms`
+    )
   }
 
   /**
@@ -592,7 +668,12 @@ export class QemuProcess {
     }
 
     if (!this.pid || !this.isAlive()) {
-      throw new Error(`Failed to start VM ${this.vmId}: process not alive after ${timeoutMs}ms`)
+      const stderr = getStderr()
+      throw new Error(
+        stderr
+          ? `Failed to start VM ${this.vmId}: process not alive after ${timeoutMs}ms: ${stderr}`
+          : `Failed to start VM ${this.vmId}: process not alive after ${timeoutMs}ms`
+      )
     }
   }
 

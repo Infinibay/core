@@ -54,9 +54,23 @@ import {
  * Interface for backend unattended managers.
  * All managers share this common interface for ISO generation.
  */
-interface UnattendedManagerInterface {
+export interface UnattendedManagerInterface {
   generateNewImage (): Promise<string>
 }
+
+/**
+ * Factory function for creating an OS-specific unattended manager instance.
+ * Allows callers to inject manager implementations without relying on relative
+ * `require()` paths into the backend package.
+ */
+export type UnattendedManagerFactory = (
+  config: UnattendedInstallConfig
+) => UnattendedManagerInterface | Promise<UnattendedManagerInterface>
+
+/**
+ * Optional map of OS types to injected manager factories.
+ */
+export type UnattendedManagerFactories = Partial<Record<OSType, UnattendedManagerFactory>>
 
 /**
  * Manager constructor signature
@@ -77,6 +91,12 @@ export interface UnattendedInstallerOptions {
   backendServicesPath?: string
   /** Monitoring configuration */
   monitorConfig?: Partial<MonitorConfig>
+  /**
+   * Optional dependency-injected manager factories keyed by OSType.
+   * When provided for the target OS, used instead of dynamically requiring
+   * backend service modules via `backendServicesPath`.
+   */
+  managerFactories?: UnattendedManagerFactories
 }
 
 /**
@@ -94,6 +114,7 @@ export class UnattendedInstaller {
   private readonly config: UnattendedInstallConfig
   private readonly monitorConfig: MonitorConfig
   private readonly backendServicesPath: string
+  private readonly managerFactories?: UnattendedManagerFactories
   private manager: UnattendedManagerInterface | null = null
 
   /**
@@ -116,6 +137,7 @@ export class UnattendedInstaller {
     this.backendServicesPath = options?.backendServicesPath ??
       process.env.INFINIBAY_BACKEND_SERVICES_PATH ??
       DEFAULT_BACKEND_SERVICES_PATH
+    this.managerFactories = options?.managerFactories
 
     // Use OS-specific timeout if not explicitly provided
     const osTimeout = getInstallationTimeout(config.os)
@@ -364,6 +386,13 @@ export class UnattendedInstaller {
    */
   private async getManagerForOS (os: OSType): Promise<UnattendedManagerInterface> {
     this.debug.log(`Loading manager for OS: ${os}`)
+
+    // Prefer dependency-injected manager factory when provided for this OS
+    const injectedFactory = this.managerFactories?.[os]
+    if (injectedFactory) {
+      this.debug.log(`Using injected manager factory for OS: ${os}`)
+      return await injectedFactory(this.config)
+    }
 
     try {
       let ManagerClass: ManagerConstructor

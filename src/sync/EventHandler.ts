@@ -146,6 +146,10 @@ export class EventHandler extends EventEmitter {
   // (B3 regression — the critic-found unattended-install race).
   private readonly installInProgress: Set<string> = new Set()
 
+  // Tracks VMs currently running terminal SHUTDOWN/POWERDOWN handling so back-to-back
+  // POWERDOWN + SHUTDOWN events from QEMU are deduplicated.
+  private readonly shutdownInProgress: Set<string> = new Set()
+
   // Resource cleanup services (created internally like HealthMonitor pattern)
   private readonly tapManager: TapDeviceManager
   private readonly nftables: NftablesService
@@ -425,14 +429,24 @@ export class EventHandler extends EventEmitter {
       }
 
       if (isTerminalShutdown) {
-        // Destructive terminal-shutdown path: status flip to 'off' + QEMU reap +
-        // resource cleanup. When the facade vmLock is provided (CORE3), serialize
-        // this whole block against concurrent locked lifecycle ops on the same
-        // vmId. When absent, run inline (backward compatible).
-        if (this.vmLock) {
-          await this.vmLock.runExclusive(vmId, () => this.handleTerminalShutdown(vmId, event, data))
-        } else {
-          await this.handleTerminalShutdown(vmId, event, data)
+        // Deduplicate back-to-back POWERDOWN + SHUTDOWN events for the same VM.
+        if (this.shutdownInProgress.has(vmId)) {
+          this.debug.log('debug', `Ignoring duplicate ${event} for VM ${vmId} (terminal shutdown already in progress)`)
+          return
+        }
+        this.shutdownInProgress.add(vmId)
+        try {
+          // Destructive terminal-shutdown path: status flip to 'off' + QEMU reap +
+          // resource cleanup. When the facade vmLock is provided (CORE3), serialize
+          // this whole block against concurrent locked lifecycle ops on the same
+          // vmId. When absent, run inline (backward compatible).
+          if (this.vmLock) {
+            await this.vmLock.runExclusive(vmId, () => this.handleTerminalShutdown(vmId, event, data))
+          } else {
+            await this.handleTerminalShutdown(vmId, event, data)
+          }
+        } finally {
+          this.shutdownInProgress.delete(vmId)
         }
       } else if (newStatus) {
         // Non-terminal status change (STOP/RESUME/SUSPEND/WAKEUP). Just update DB.
@@ -804,6 +818,10 @@ export class EventHandler extends EventEmitter {
     // PID was known to monitor). Mirrors the cleanup logic in VMLifecycle.stop() to
     // ensure consistent state regardless of shutdown source (host vs guest).
     await this.cleanupVMResources(vmId, tapDeviceName)
+
+    // Disconnect and detach the QMP client on terminal shutdown so it does not
+    // leak sockets or attempt reconnects against a dead VM.
+    await this.detachFromVM(vmId, true)
   }
 
   /**

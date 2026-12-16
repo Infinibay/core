@@ -35,12 +35,13 @@ import * as path from 'path'
 import { QemuProcess } from './QemuProcess'
 import { QMPClient } from './QMPClient'
 import { QemuCommandBuilder } from './QemuCommandBuilder'
+import { VmConfigValidator } from './VmConfigValidator'
 import { TapDeviceManager } from '../network/TapDeviceManager'
 import { NftablesService } from '../network/NftablesService'
 import { MacAddressGenerator } from '../network/MacAddressGenerator'
 import { QemuImgService } from '../storage/QemuImgService'
-import { SpiceConfig } from '../display/SpiceConfig'
 import { VncConfig } from '../display/VncConfig'
+import { SpiceDisplayProvider, InfiniGpuDisplayProvider } from '../display/DisplayProvider'
 import { SPICE_MIN_PORT, SPICE_MAX_PORT, DEFAULT_SPICE_ADDR, DEFAULT_VNC_ADDR, VNC_BASE_PORT, isLoopbackAddr, resolveBindAddress } from '../types/display.types'
 import * as os from 'os'
 import { assertSafeOptionValue } from '../utils/qemuArgSafety'
@@ -49,6 +50,8 @@ import { EventHandler } from '../sync/EventHandler'
 import { Debugger } from '../utils/debug'
 import { sleep } from '../utils/retry'
 import {
+  DisplayProtocol,
+  GpuMode,
   VMCreateConfig,
   VMCreateResult,
   VMStartConfig,
@@ -64,10 +67,7 @@ import {
   DEFAULT_QMP_SOCKET_DIR,
   DEFAULT_DISK_DIR,
   DEFAULT_PIDFILE_DIR,
-  DEFAULT_NETWORK_MODEL,
   DEFAULT_DISK_FORMAT,
-  DEFAULT_DISK_BUS,
-  DEFAULT_DISK_CACHE,
   RESTART_DELAY_MS,
   PROCESS_EXIT_POLL_INTERVAL,
   RUNTIME_DISK_SIZE_PLACEHOLDER_GB
@@ -83,6 +83,7 @@ import {
 import { UnattendedInstaller } from '../unattended/UnattendedInstaller'
 import { CgroupsManager } from '../system/CgroupsManager'
 import { detectOSType, getDriverPreset } from '../config/DriverPresets'
+import { ROMS_DIR } from '../config/systemPaths'
 import { KeyedMutex } from '../utils/KeyedMutex'
 
 /**
@@ -136,6 +137,7 @@ export class VMLifecycle {
   private readonly pidfileDir: string
 
   // Service instances (created per operation)
+  private readonly validator: VmConfigValidator
   private readonly tapManager: TapDeviceManager
   private readonly nftables: NftablesService
   private readonly qemuImg: QemuImgService
@@ -170,6 +172,14 @@ export class VMLifecycle {
     this.pidfileDir = options?.pidfileDir ?? DEFAULT_PIDFILE_DIR
 
     // Initialize service instances
+    this.validator = new VmConfigValidator(
+      {
+        diskDir: this.diskDir,
+        qmpSocketDir: this.qmpSocketDir,
+        pidfileDir: this.pidfileDir
+      },
+      this.debug
+    )
     this.tapManager = new TapDeviceManager()
     this.nftables = new NftablesService()
     this.qemuImg = new QemuImgService()
@@ -220,7 +230,7 @@ export class VMLifecycle {
     this.debug.log(`Creating VM: ${config.name} (${config.internalName}) [DB ID: ${config.vmId}]`)
 
     // Validate configuration
-    this.validateCreateConfig(config)
+    this.validator.validateCreateConfig(config)
 
     // Validate CPU pinning if provided (early validation before resource allocation)
     if (config.cpuPinning && config.cpuPinning.length > 0) {
@@ -240,7 +250,7 @@ export class VMLifecycle {
     const vmId = config.vmId
 
     // Generate paths using internalName (not vmId) for filesystem resources
-    const paths = this.generatePaths(config.internalName, config.disks.length)
+    const paths = this.validator.generatePaths(config.internalName, config.disks.length)
 
     // Track resources for cleanup on failure
     const resources: CleanupResources = {
@@ -444,21 +454,21 @@ export class VMLifecycle {
       const presetNetworkQueues = config.networkQueues ?? null
 
       // Compute effective values using validation methods (same as start() does for restarts)
-      const effectiveMachineType = this.validateMachineType(presetMachineType)
+      const effectiveMachineType = this.validator.validateMachineType(presetMachineType)
       const effectiveCpuModel = presetCpuModel
-      const effectiveDiskBus = this.validateDiskBus(presetDiskBus)
-      const effectiveDiskCacheMode = this.validateDiskCacheMode(presetDiskCacheMode)
-      const effectiveNetworkModel = this.validateNetworkModel(presetNetworkModel)
+      const effectiveDiskBus = this.validator.validateDiskBus(presetDiskBus)
+      const effectiveDiskCacheMode = this.validator.validateDiskCacheMode(presetDiskCacheMode)
+      const effectiveNetworkModel = this.validator.validateNetworkModel(presetNetworkModel)
       // Calculate network queues: explicit config takes precedence, otherwise auto-calculate from CPU cores
-      const effectiveNetworkQueues = this.calculateNetworkQueues(config.cpuCores, presetNetworkQueues)
+      const effectiveNetworkQueues = this.validator.calculateNetworkQueues(config.cpuCores, presetNetworkQueues)
       const effectiveMemoryBalloon = config.memoryBalloon ?? false
 
       // Validate UEFI firmware at creation time - coerce invalid paths to BIOS mode (null)
       // This ensures the database always reflects the actual boot mode that will be used
-      const effectiveUefiFirmware = this.validateUefiFirmware(config.uefiFirmware)
+      const effectiveUefiFirmware = this.validator.validateUefiFirmware(config.uefiFirmware)
 
       // Validate hugepages at creation time - check availability and coerce to false if unavailable
-      const effectiveHugepages = this.validateHugepages(config.hugepages)
+      const effectiveHugepages = this.validator.validateHugepages(config.hugepages)
 
       // H3: Mark the row TRANSIENT ('starting') BEFORE we spawn QEMU. Until now
       // the row stayed 'off' while QEMU was already live, so the HealthMonitor
@@ -505,7 +515,7 @@ export class VMLifecycle {
         DISPLAY_PORT_LOCK_KEY,
         async () => {
           // Validate display port at creation time - ensure it's within valid range and available
-          const validatedDisplayPort = this.validateDisplayPort(config.displayPort)
+          const validatedDisplayPort = this.validator.validateDisplayPort(config.displayPort)
           const effectiveDisplayPort = await this.findAvailableDisplayPort(validatedDisplayPort)
 
           const qemuConfig = {
@@ -894,7 +904,7 @@ export class VMLifecycle {
         this.debug.log(`Using stored disk paths: ${diskPaths.join(', ')}`)
       } else {
         // Legacy single-disk VM - compute path from internalName
-        const legacyPaths = this.generatePaths(vmConfig.internalName, 1)
+        const legacyPaths = this.validator.generatePaths(vmConfig.internalName, 1)
         diskPaths = legacyPaths.diskPaths
         this.debug.log(`Using legacy single-disk path: ${diskPaths[0]}`)
 
@@ -1012,7 +1022,7 @@ export class VMLifecycle {
       }
 
       // 8. Get display configuration
-      const displayProtocol = (vmConfig.configuration?.graphicProtocol as 'spice' | 'vnc') ?? 'spice'
+      const displayProtocol = (vmConfig.configuration?.graphicProtocol as DisplayProtocol) ?? 'spice'
       const displayPassword = vmConfig.configuration?.graphicPassword ?? undefined
       // Resolve the bind address defensively. A concrete routable IP that was
       // persisted at create time (or frozen in by a backend cron) is UNBINDABLE
@@ -1157,16 +1167,18 @@ export class VMLifecycle {
         displayPort,
         displayPassword,
         displayAddr,
+        gpuMode: (vmConfig.configuration?.gpuMode as GpuMode | undefined) ?? undefined,
+        gpuRenderNode: vmConfig.configuration?.gpuRenderNode ?? undefined,
         gpuPciAddress: vmConfig.gpuPciAddress ?? undefined
         // Note: ISO not included for start - VM should boot from disk
       }
 
       // 13a. Compute effective QEMU configuration values (validated with defaults)
-      const effectiveMachineType = this.validateMachineType(vmConfig.configuration?.machineType)
+      const effectiveMachineType = this.validator.validateMachineType(vmConfig.configuration?.machineType)
       const effectiveCpuModel = vmConfig.configuration?.cpuModel ?? 'host'
-      const effectiveDiskBus = this.validateDiskBus(vmConfig.configuration?.diskBus)
-      const effectiveDiskCacheMode = this.validateDiskCacheMode(vmConfig.configuration?.diskCacheMode)
-      const effectiveNetworkModel = this.validateNetworkModel(vmConfig.configuration?.networkModel)
+      const effectiveDiskBus = this.validator.validateDiskBus(vmConfig.configuration?.diskBus)
+      const effectiveDiskCacheMode = this.validator.validateDiskCacheMode(vmConfig.configuration?.diskCacheMode)
+      const effectiveNetworkModel = this.validator.validateNetworkModel(vmConfig.configuration?.networkModel)
       const effectiveMemoryBalloon = vmConfig.configuration?.memoryBalloon ?? false
 
       // Base QEMU build options shared across spawn attempts (displayPort varies).
@@ -1190,7 +1202,7 @@ export class VMLifecycle {
         enableUsbTablet: vmConfig.configuration?.enableUsbTablet,
         // CPU pinning configuration
         enableNumaCtlPinning: vmConfig.configuration?.enableNumaCtlPinning,
-        cpuPinningStrategy: this.validateCpuPinningStrategy(vmConfig.configuration?.cpuPinningStrategy),
+        cpuPinningStrategy: this.validator.validateCpuPinningStrategy(vmConfig.configuration?.cpuPinningStrategy),
         // MF-4: the -runas privilege drop must survive every restart. create()
         // applies runAsUser, but start() rebuilds the command from DB config and
         // historically set neither runAsUser nor disableSandbox, so operator
@@ -2155,94 +2167,6 @@ export class VMLifecycle {
   }
 
   /**
-   * Validates VM creation configuration
-   */
-  private validateCreateConfig (config: VMCreateConfig): void {
-    const errors: string[] = []
-
-    if (!config.vmId || config.vmId.trim().length === 0) {
-      errors.push('VM database ID (vmId) is required')
-    }
-    if (!config.name || config.name.trim().length === 0) {
-      errors.push('VM name is required')
-    }
-    if (!config.internalName || config.internalName.trim().length === 0) {
-      errors.push('VM internal name is required')
-    }
-    if (!config.os || config.os.trim().length === 0) {
-      errors.push('OS type is required')
-    }
-    if (!config.cpuCores || config.cpuCores < 1) {
-      errors.push('CPU cores must be at least 1')
-    }
-    if (!config.ramGB || config.ramGB < 0.5) {
-      errors.push('RAM must be at least 0.5 GB')
-    }
-    // Validate disks array
-    if (!config.disks || !Array.isArray(config.disks) || config.disks.length === 0) {
-      errors.push('At least one disk configuration is required')
-    } else {
-      config.disks.forEach((disk, index) => {
-        if (!disk.sizeGB || disk.sizeGB < 1) {
-          errors.push(`Disk ${index}: size must be at least 1 GB`)
-        }
-      })
-    }
-    if (!config.bridge || config.bridge.trim().length === 0) {
-      errors.push('Network bridge is required')
-    }
-    if (!config.displayType || !['spice', 'vnc'].includes(config.displayType)) {
-      errors.push('Display type must be "spice" or "vnc"')
-    }
-    if (config.displayPort === undefined || config.displayPort < 0) {
-      errors.push('Display port is required and must be non-negative')
-    }
-
-    // Validate CPU pinning strategy if provided
-    if (config.cpuPinningStrategy !== undefined) {
-      const validStrategies = ['basic', 'hybrid'] as const
-      if (!validStrategies.includes(config.cpuPinningStrategy)) {
-        errors.push(`Invalid cpuPinningStrategy: '${config.cpuPinningStrategy}'. Must be 'basic' or 'hybrid'`)
-      }
-    }
-
-    if (errors.length > 0) {
-      throw new LifecycleError(
-        LifecycleErrorCode.INVALID_CONFIG,
-        `Invalid VM configuration: ${errors.join(', ')}`,
-        config.vmId,
-        { errors }
-      )
-    }
-  }
-
-  /**
-   * Generates file paths for VM resources
-   *
-   * @param internalName - VM internal name
-   * @param diskCount - Number of disks (default: 1)
-   * @returns Object with disk paths array, QMP socket path, and PID file path
-   */
-  private generatePaths (internalName: string, diskCount: number = 1): {
-    diskPaths: string[]
-    qmpSocketPath: string
-    pidFilePath: string
-  } {
-    const diskPaths: string[] = []
-    for (let i = 0; i < diskCount; i++) {
-      // First disk has no suffix, subsequent disks have -disk1, -disk2, etc.
-      const suffix = i === 0 ? '' : `-disk${i}`
-      diskPaths.push(path.join(this.diskDir, `${internalName}${suffix}.qcow2`))
-    }
-
-    return {
-      diskPaths,
-      qmpSocketPath: path.join(this.qmpSocketDir, `${internalName}.sock`),
-      pidFilePath: path.join(this.pidfileDir, `${internalName}.pid`)
-    }
-  }
-
-  /**
    * Ensures required directories exist
    */
   private async ensureDirectories (): Promise<void> {
@@ -2303,131 +2227,8 @@ export class VMLifecycle {
   }
 
   // ===========================================================================
-  // QEMU Configuration Validation Helpers
+  // Display Port Allocation Helpers
   // ===========================================================================
-
-  /** Allowed machine types for QEMU */
-  private static readonly VALID_MACHINE_TYPES = ['q35', 'pc'] as const
-  /** Allowed disk bus types */
-  private static readonly VALID_DISK_BUS_TYPES = ['virtio', 'scsi', 'ide', 'sata'] as const
-  /** Allowed disk cache modes */
-  private static readonly VALID_DISK_CACHE_MODES = ['writeback', 'writethrough', 'none', 'unsafe'] as const
-  /** Allowed network models */
-  private static readonly VALID_NETWORK_MODELS = ['virtio-net-pci', 'e1000'] as const
-  /** Allowed CPU pinning strategies */
-  private static readonly VALID_CPU_PINNING_STRATEGIES = ['basic', 'hybrid'] as const
-
-  /**
-   * Validates machine type and returns a valid value, logging a warning if invalid.
-   */
-  private validateMachineType (value: string | null | undefined): 'q35' | 'pc' {
-    const defaultValue: 'q35' | 'pc' = 'q35'
-    if (!value) return defaultValue
-
-    if (VMLifecycle.VALID_MACHINE_TYPES.includes(value as typeof VMLifecycle.VALID_MACHINE_TYPES[number])) {
-      return value as 'q35' | 'pc'
-    }
-
-    this.debug.log('warn', `Invalid machineType '${value}', using default '${defaultValue}'`)
-    return defaultValue
-  }
-
-  /**
-   * Validates disk bus type and returns a valid value, logging a warning if invalid.
-   */
-  private validateDiskBus (value: string | null | undefined): 'virtio' | 'scsi' | 'ide' | 'sata' {
-    const defaultValue = DEFAULT_DISK_BUS as 'virtio' | 'scsi' | 'ide' | 'sata'
-    if (!value) return defaultValue
-
-    if (VMLifecycle.VALID_DISK_BUS_TYPES.includes(value as typeof VMLifecycle.VALID_DISK_BUS_TYPES[number])) {
-      return value as 'virtio' | 'scsi' | 'ide' | 'sata'
-    }
-
-    this.debug.log('warn', `Invalid diskBus '${value}', using default '${defaultValue}'`)
-    return defaultValue
-  }
-
-  /**
-   * Validates disk cache mode and returns a valid value, logging a warning if invalid.
-   */
-  private validateDiskCacheMode (value: string | null | undefined): 'writeback' | 'writethrough' | 'none' | 'unsafe' {
-    const defaultValue = DEFAULT_DISK_CACHE as 'writeback' | 'writethrough' | 'none' | 'unsafe'
-    if (!value) return defaultValue
-
-    if (VMLifecycle.VALID_DISK_CACHE_MODES.includes(value as typeof VMLifecycle.VALID_DISK_CACHE_MODES[number])) {
-      return value as 'writeback' | 'writethrough' | 'none' | 'unsafe'
-    }
-
-    this.debug.log('warn', `Invalid diskCacheMode '${value}', using default '${defaultValue}'`)
-    return defaultValue
-  }
-
-  /**
-   * Validates network model and returns a valid value, logging a warning if invalid.
-   */
-  private validateNetworkModel (value: string | null | undefined): 'virtio-net-pci' | 'e1000' {
-    const defaultValue = DEFAULT_NETWORK_MODEL as 'virtio-net-pci' | 'e1000'
-    if (!value) return defaultValue
-
-    if (VMLifecycle.VALID_NETWORK_MODELS.includes(value as typeof VMLifecycle.VALID_NETWORK_MODELS[number])) {
-      return value as 'virtio-net-pci' | 'e1000'
-    }
-
-    this.debug.log('warn', `Invalid networkModel '${value}', using default '${defaultValue}'`)
-    return defaultValue
-  }
-
-  /**
-   * Validates CPU pinning strategy and returns a valid value, logging a warning if invalid.
-   *
-   * @remarks
-   * This method provides defensive validation against corrupt database values.
-   * If the stored strategy is not 'basic' or 'hybrid', it returns 'basic' as the default.
-   */
-  private validateCpuPinningStrategy (value: string | null | undefined): 'basic' | 'hybrid' | undefined {
-    if (value === null || value === undefined) return undefined
-
-    if (VMLifecycle.VALID_CPU_PINNING_STRATEGIES.includes(value as typeof VMLifecycle.VALID_CPU_PINNING_STRATEGIES[number])) {
-      return value as 'basic' | 'hybrid'
-    }
-
-    this.debug.log('warn', `Invalid cpuPinningStrategy '${value}', using default 'basic'`)
-    return 'basic'
-  }
-
-  /**
-   * Validates display port and returns a valid value, logging a warning if invalid.
-   *
-   * @param port - The port to validate (from database or config)
-   * @returns A valid port number within SPICE_MIN_PORT-SPICE_MAX_PORT range, or SPICE_MIN_PORT as default
-   *
-   * @remarks
-   * This method provides defensive validation against corrupt database values.
-   * If the stored port is NULL, undefined, not an integer, or outside the valid
-   * range (5900-65535), it returns the default port (5900) and logs a warning.
-   */
-  private validateDisplayPort (port: number | null | undefined): number {
-    const defaultPort = SPICE_MIN_PORT
-
-    // Handle NULL or undefined
-    if (port === null || port === undefined) {
-      return defaultPort
-    }
-
-    // Check if it's a valid integer
-    if (!Number.isInteger(port)) {
-      this.debug.log('warn', `Invalid displayPort '${port}' (not an integer), using default '${defaultPort}'`)
-      return defaultPort
-    }
-
-    // Check if it's within valid range
-    if (port < SPICE_MIN_PORT || port > SPICE_MAX_PORT) {
-      this.debug.log('warn', `Invalid displayPort '${port}' (out of range ${SPICE_MIN_PORT}-${SPICE_MAX_PORT}), using default '${defaultPort}'`)
-      return defaultPort
-    }
-
-    return port
-  }
 
   /**
    * Checks if a TCP port is available for binding.
@@ -2497,202 +2298,6 @@ export class VMLifecycle {
       undefined,
       { startPort, endPort, attemptsChecked: maxAttempts }
     )
-  }
-
-  /** Maximum supported network queues */
-  private static readonly MAX_NETWORK_QUEUES = 4
-
-  /**
-   * Calculates optimal network queue count based on CPU cores.
-   * Multi-queue networking improves performance by parallelizing packet processing.
-   *
-   * @param cpuCores - Number of VM CPU cores
-   * @param configuredQueues - Explicitly configured queue count (nullable)
-   * @returns Queue count (1-4, where 1 = single queue, >1 = multi-queue with vhost)
-   *
-   * @remarks
-   * **Behavior:**
-   * - If `configuredQueues` is explicitly set (non-null), use that value (clamped to 1-4)
-   * - Otherwise, auto-calculate as `min(cpuCores, 4)`
-   * - Returns 1 for single-core VMs (no multi-queue benefit)
-   * - Caps at 4 queues to avoid excessive overhead
-   *
-   * **Note on OS Presets:**
-   * Network queue count is NOT derived from OS driver presets. While presets define
-   * recommended queue counts for documentation purposes, this method always uses
-   * CPU-based auto-calculation when no explicit value is provided. This ensures
-   * optimal queue distribution based on the VM's actual hardware allocation.
-   */
-  private calculateNetworkQueues (cpuCores: number, configuredQueues: number | null | undefined): number {
-    // Explicit configuration takes precedence
-    if (configuredQueues !== null && configuredQueues !== undefined) {
-      // Warn if configured value exceeds maximum
-      if (configuredQueues > VMLifecycle.MAX_NETWORK_QUEUES) {
-        this.debug.log('warn', `Configured networkQueues (${configuredQueues}) exceeds maximum (${VMLifecycle.MAX_NETWORK_QUEUES}), clamping to ${VMLifecycle.MAX_NETWORK_QUEUES}`)
-      }
-      // Clamp to valid range: 1 to MAX_NETWORK_QUEUES
-      return Math.max(1, Math.min(configuredQueues, VMLifecycle.MAX_NETWORK_QUEUES))
-    }
-
-    // Auto-calculate: min(cpuCores, 4)
-    return Math.min(cpuCores, VMLifecycle.MAX_NETWORK_QUEUES)
-  }
-
-  /**
-   * Validates UEFI firmware path and checks file existence.
-   * Returns the validated path or null if firmware should not be used.
-   */
-  private validateUefiFirmware (firmwarePath: string | null | undefined): string | null {
-    if (!firmwarePath) return null
-
-    // Normalize path
-    const normalizedPath = path.resolve(firmwarePath)
-
-    // Check if file exists
-    if (!fs.existsSync(normalizedPath)) {
-      this.debug.log('warn', `UEFI firmware file not found: ${normalizedPath}. Falling back to BIOS boot.`)
-      return null
-    }
-
-    // Validate it's a readable file
-    try {
-      fs.accessSync(normalizedPath, fs.constants.R_OK)
-    } catch {
-      this.debug.log('warn', `UEFI firmware file not readable: ${normalizedPath}. Falling back to BIOS boot.`)
-      return null
-    }
-
-    return normalizedPath
-  }
-
-  /**
-   * Validates that hugepages are available on the host system.
-   * Checks if /dev/hugepages is mounted as hugetlbfs and accessible.
-   *
-   * @param enabled - Whether hugepages should be enabled
-   * @returns true if hugepages should be used, false otherwise
-   *
-   * @remarks
-   * - Returns false if enabled is false/null/undefined
-   * - Checks if /dev/hugepages directory exists
-   * - Verifies directory is readable/writable
-   * - Verifies /dev/hugepages is actually mounted as hugetlbfs via /proc/mounts
-   * - Logs warning and returns false on validation failure (graceful degradation)
-   * - Does not throw errors to avoid blocking VM start
-   */
-  private validateHugepages (enabled: boolean | null | undefined): boolean {
-    if (!enabled) return false
-
-    const hugepagesPath = '/dev/hugepages'
-
-    // Check if directory exists
-    if (!fs.existsSync(hugepagesPath)) {
-      this.debug.log('warn', `Hugepages requested but ${hugepagesPath} does not exist. Ensure hugepages are configured in kernel. Falling back to standard memory.`)
-      return false
-    }
-
-    // Check if directory is accessible (readable and writable)
-    try {
-      fs.accessSync(hugepagesPath, fs.constants.R_OK | fs.constants.W_OK)
-    } catch {
-      this.debug.log('warn', `Hugepages requested but ${hugepagesPath} is not accessible. Check permissions and mount status. Falling back to standard memory.`)
-      return false
-    }
-
-    // Verify that /dev/hugepages is actually mounted as hugetlbfs
-    // by reading /proc/mounts and checking for a matching entry
-    try {
-      const mounts = fs.readFileSync('/proc/mounts', 'utf8')
-      // Each line in /proc/mounts: device mountpoint fstype options dump pass
-      // We look for a line where mountpoint is /dev/hugepages and fstype is hugetlbfs
-      const isHugetlbfsMounted = mounts.split('\n').some(line => {
-        const parts = line.split(/\s+/)
-        // parts[1] = mountpoint, parts[2] = filesystem type
-        return parts[1] === hugepagesPath && parts[2] === 'hugetlbfs'
-      })
-
-      if (!isHugetlbfsMounted) {
-        this.debug.log('warn', `Hugepages requested but ${hugepagesPath} is not mounted as hugetlbfs. Run 'mount -t hugetlbfs hugetlbfs ${hugepagesPath}' or add to /etc/fstab. Falling back to standard memory.`)
-        return false
-      }
-    } catch {
-      this.debug.log('warn', `Hugepages requested but unable to read /proc/mounts to verify hugetlbfs mount. Falling back to standard memory.`)
-      return false
-    }
-
-    // Validation passed
-    return true
-  }
-
-  /**
-   * Sets up per-VM UEFI variables file
-   *
-   * Creates a copy of the OVMF_VARS template file for each VM to store
-   * persistent UEFI settings (boot entries, secure boot state, etc.).
-   *
-   * @param vmId - The VM identifier used for naming the vars file
-   * @param firmwarePath - Path to OVMF_CODE firmware (used to find matching OVMF_VARS)
-   * @returns Path to the VM-specific vars file, or null if setup failed
-   *
-   * @remarks
-   * Common OVMF_VARS locations:
-   * - /usr/share/OVMF/OVMF_VARS.fd (Debian/Ubuntu)
-   * - /usr/share/edk2/ovmf/OVMF_VARS.fd (Fedora/RHEL)
-   * - /usr/share/OVMF/OVMF_VARS.ms.fd (Microsoft-signed for Secure Boot)
-   */
-  private setupUefiVars (vmId: string, firmwarePath: string): string | null {
-    try {
-      // Determine the OVMF_VARS template path based on the OVMF_CODE path
-      // E.g., /usr/share/OVMF/OVMF_CODE_4M.fd -> /usr/share/OVMF/OVMF_VARS_4M.fd
-      const firmwareDir = path.dirname(firmwarePath)
-      const firmwareBasename = path.basename(firmwarePath)
-
-      // Build template paths based on firmware variant (4M or legacy)
-      const is4M = firmwareBasename.includes('_4M')
-      const varsSuffix = is4M ? '_4M' : ''
-
-      const templatePaths = [
-        path.join(firmwareDir, `OVMF_VARS${varsSuffix}.fd`),
-        path.join(firmwareDir, `OVMF_VARS${varsSuffix}.ms.fd`),
-        `/usr/share/OVMF/OVMF_VARS${varsSuffix}.fd`,
-        `/usr/share/edk2/ovmf/OVMF_VARS${varsSuffix}.fd`,
-        // Fallback to legacy paths if 4M variant not found
-        path.join(firmwareDir, 'OVMF_VARS.fd'),
-        '/usr/share/OVMF/OVMF_VARS.fd',
-        '/usr/share/edk2/ovmf/OVMF_VARS.fd'
-      ]
-
-      // Find the first existing template
-      let templatePath: string | null = null
-      for (const candidate of templatePaths) {
-        if (fs.existsSync(candidate)) {
-          templatePath = candidate
-          break
-        }
-      }
-
-      if (!templatePath) {
-        this.debug.log('warn', 'UEFI vars template not found. UEFI settings will not persist between reboots.')
-        return null
-      }
-
-      // Create the per-VM vars file path
-      const varsFilename = `uefi-vars-${vmId}.fd`
-      const varsPath = path.join(this.diskDir, varsFilename)
-
-      // Copy template if vars file doesn't exist
-      if (!fs.existsSync(varsPath)) {
-        this.debug.log('info', `Creating UEFI vars file from template: ${templatePath}`)
-        fs.copyFileSync(templatePath, varsPath)
-        // Ensure the vars file is writable
-        fs.chmodSync(varsPath, 0o644)
-      }
-
-      return varsPath
-    } catch (error) {
-      this.debug.log('warn', `Failed to setup UEFI vars file: ${error}. UEFI settings will not persist.`)
-      return null
-    }
   }
 
   /**
@@ -2768,7 +2373,8 @@ export class VMLifecycle {
     // Defense-in-depth: enable the QEMU seccomp sandbox by default so a guest that
     // compromises QEMU cannot trivially pivot to the (root) host. Opt-out via
     // qemuConfig.disableSandbox for the rare device that genuinely needs spawn.
-    if (qemuConfig?.disableSandbox !== true) {
+    const envDisableSandbox = process.env.INFINIZATION_DISABLE_SANDBOX === 'true'
+    if (qemuConfig?.disableSandbox !== true && !envDisableSandbox) {
       builder.enableSeccompSandbox()
     }
     // If an unprivileged QEMU user is configured, drop privileges to it.
@@ -2777,20 +2383,30 @@ export class VMLifecycle {
     }
 
     // Validate and get effective configuration values
-    const effectiveMachineType = this.validateMachineType(qemuConfig?.machineType)
+    const effectiveMachineType = this.validator.validateMachineType(qemuConfig?.machineType)
     const effectiveCpuModel = qemuConfig?.cpuModel ?? 'host'
-    const effectiveDiskBus = this.validateDiskBus(qemuConfig?.diskBus)
-    const effectiveDiskCacheMode = this.validateDiskCacheMode(qemuConfig?.diskCacheMode)
-    const effectiveNetworkModel = this.validateNetworkModel(qemuConfig?.networkModel)
-    const effectiveNetworkQueues = this.calculateNetworkQueues(
+    const effectiveDiskBus = this.validator.validateDiskBus(qemuConfig?.diskBus)
+    const effectiveDiskCacheMode = this.validator.validateDiskCacheMode(qemuConfig?.diskCacheMode)
+    const effectiveNetworkModel = this.validator.validateNetworkModel(qemuConfig?.networkModel)
+    const effectiveNetworkQueues = this.validator.calculateNetworkQueues(
       config.cpuCores,
       qemuConfig?.networkQueues
     )
 
+    const useVenusSharedMem =
+      (config.displayType === 'infinigpu' || config.gpuMode === 'shared') &&
+      (config.gpuEnableVenus === true || process.env.INFINIGPU_VENUS_ENABLED === 'true')
+
     // Base configuration
+    builder.enableKvm()
+    if (useVenusSharedMem) {
+      builder
+        .addSharedMemfdBackend('mem0', config.ramGB)
+        .setMachine(effectiveMachineType, { memoryBackend: 'mem0' })
+    } else {
+      builder.setMachine(effectiveMachineType)
+    }
     builder
-      .enableKvm()
-      .setMachine(effectiveMachineType)
       .setRtc('utc')
       .setCpu(effectiveCpuModel, config.cpuCores)
       .setMemory(config.ramGB)
@@ -2829,13 +2445,13 @@ export class VMLifecycle {
     }
 
     // UEFI firmware configuration
-    const validatedFirmware = this.validateUefiFirmware(qemuConfig?.uefiFirmware)
+    const validatedFirmware = this.validator.validateUefiFirmware(qemuConfig?.uefiFirmware)
     if (validatedFirmware) {
       builder.setFirmware(validatedFirmware)
       this.debug.log('info', `UEFI firmware enabled: ${validatedFirmware}`)
 
       // Create per-VM UEFI vars file for persistent UEFI settings
-      const uefiVarsPath = this.setupUefiVars(config.vmId, validatedFirmware)
+      const uefiVarsPath = this.validator.setupUefiVars(config.vmId, validatedFirmware)
       if (uefiVarsPath) {
         builder.setUefiVars(uefiVarsPath)
         this.debug.log('info', `UEFI vars file: ${uefiVarsPath}`)
@@ -2844,7 +2460,7 @@ export class VMLifecycle {
     // If no firmware specified or validation failed, QEMU defaults to BIOS boot
 
     // Hugepages configuration for improved memory performance
-    const shouldUseHugepages = this.validateHugepages(qemuConfig?.hugepages)
+    const shouldUseHugepages = this.validator.validateHugepages(qemuConfig?.hugepages)
     if (shouldUseHugepages) {
       builder.enableHugepages()
       this.debug.log('info', 'Hugepages enabled for VM memory allocation')
@@ -2856,10 +2472,10 @@ export class VMLifecycle {
     // superior functionality and both share the virtio-serial controller
     const hasGuestAgent = !!(config.guestAgentSocketPath ?? qemuConfig?.guestAgentSocketPath)
     // Use validated display port from qemuConfig if available, otherwise validate from config
-    const effectiveDisplayPort = this.validateDisplayPort(qemuConfig?.displayPort ?? config.displayPort)
+    const effectiveDisplayPort = this.validator.validateDisplayPort(qemuConfig?.displayPort ?? config.displayPort)
 
     // Secure-by-default display binding.
-    const effectiveDisplayAddr = config.displayAddr ?? (config.displayType === 'spice' ? DEFAULT_SPICE_ADDR : DEFAULT_VNC_ADDR)
+    const effectiveDisplayAddr = config.displayAddr ?? (config.displayType === 'vnc' ? DEFAULT_VNC_ADDR : DEFAULT_SPICE_ADDR)
     const hasDisplayPassword = !!config.displayPassword
     if (hasDisplayPassword) {
       // The password is delivered over QMP (set_password) after connect, never on
@@ -2877,45 +2493,33 @@ export class VMLifecycle {
       )
     }
 
-    if (config.displayType === 'spice') {
-      const spiceConfig = new SpiceConfig({
+    if (config.displayType === 'infinigpu' || config.gpuMode === 'shared') {
+      const infiniGpuProvider = new InfiniGpuDisplayProvider()
+      const displayResult = infiniGpuProvider.buildDisplayArgs({
         port: effectiveDisplayPort,
         addr: effectiveDisplayAddr,
-        // Password is NEVER placed on the command line (it would leak via ps /
-        // /proc/<pid>/cmdline). When a password is configured we require a ticket
-        // and set it over QMP after connect; otherwise (loopback-only) we allow
-        // ticketing to be disabled so a local console still works.
-        password: undefined,
-        disableTicketing: !hasDisplayPassword,
+        hasPassword: hasDisplayPassword,
         enableAgent: !hasGuestAgent,
-
-        // ===== Performance Optimizations =====
-        // Use auto_glz for best compression/performance balance
-        imageCompression: 'auto_glz',
-        // Auto JPEG compression for WAN scenarios
-        jpegWanCompression: 'auto',
-        // Auto zlib-glz compression for WAN scenarios
-        zlibGlzWanCompression: 'auto',
-        // Smart video streaming detection (filter mode)
-        streamingVideo: 'filter',
-        // Enable playback compression (CELT algorithm)
-        playbackCompression: 'on',
-
-        // GL acceleration disabled by default (requires recent QEMU/SPICE)
-        // Can be enabled via qemuConfig if needed
-        gl: false,
-
-        // Agent features enabled by default
-        disableCopyPaste: false,
-        disableAgentFileXfer: false,
-        seamlessMigration: false
+        renderNode: config.gpuRenderNode,
+        enableVenus: useVenusSharedMem
       })
-
-      // Determine QXL memory based on expected resolution
-      // Default 16MB for standard resolutions, can be overridden via config
+      builder.applyDisplayProviderResult(displayResult)
+      if (displayResult.fellBackToSpice) {
+        this.debug.log('warn', `InfiniGPU display fell back to SPICE for VM ${config.vmId}: ${displayResult.fallbackReason}`)
+      } else {
+        this.debug.log(`InfiniGPU display configured with renderNode=${displayResult.renderNode}, venus=${useVenusSharedMem}`)
+      }
+    } else if (config.displayType === 'spice') {
+      const spiceProvider = new SpiceDisplayProvider()
       const qxlMemoryMB = 16
-
-      builder.addSpice(spiceConfig, qxlMemoryMB)
+      const displayResult = spiceProvider.buildDisplayArgs({
+        port: effectiveDisplayPort,
+        addr: effectiveDisplayAddr,
+        hasPassword: hasDisplayPassword,
+        enableAgent: !hasGuestAgent,
+        qxlMemoryMB
+      })
+      builder.applyDisplayProviderResult(displayResult)
       this.debug.log(`SPICE display configured with optimizations: compression=auto_glz, streaming=filter, qxl_mem=${qxlMemoryMB}MB`)
     } else {
       // VncConfig expects a DISPLAY NUMBER (0-99), not a TCP port. effectiveDisplay
@@ -2958,12 +2562,12 @@ export class VMLifecycle {
     if (config.gpuPciAddress) {
       // Validate ROM file path early to provide clear error message
       if (config.gpuRomfile) {
-        const ALLOWED_ROM_DIR = '/var/lib/infinization/roms/'
+        const allowedRomDir = ROMS_DIR.endsWith(path.sep) ? ROMS_DIR : ROMS_DIR + path.sep
         const normalizedRomPath = path.resolve(config.gpuRomfile)
-        if (!normalizedRomPath.startsWith(ALLOWED_ROM_DIR)) {
+        if (!normalizedRomPath.startsWith(allowedRomDir)) {
           throw new LifecycleError(
             LifecycleErrorCode.INVALID_CONFIG,
-            `GPU ROM file must be located in ${ALLOWED_ROM_DIR}. ` +
+            `GPU ROM file must be located in ${allowedRomDir}. ` +
             `Configured path '${config.gpuRomfile}' resolves to '${normalizedRomPath}' which is outside the allowed directory.`
           )
         }

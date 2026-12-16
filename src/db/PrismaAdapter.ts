@@ -76,6 +76,8 @@ interface PrismaMachineConfigurationRecord {
   graphicPassword?: string | null
   graphicHost?: string | null
   assignedGpuBus?: string | null
+  gpuMode?: string | null
+  gpuRenderNode?: string | null
   // QEMU configuration fields
   bridge?: string | null
   machineType?: string | null
@@ -226,6 +228,8 @@ const MACHINE_CONFIG_SELECT = {
   graphicPassword: true,
   graphicHost: true,
   assignedGpuBus: true,
+  gpuMode: true,
+  gpuRenderNode: true,
   // QEMU configuration fields
   bridge: true,
   machineType: true,
@@ -1202,6 +1206,8 @@ export class PrismaAdapter implements DatabaseAdapter {
       graphicPassword: config.graphicPassword ?? null,
       graphicHost: config.graphicHost ?? null,
       assignedGpuBus: config.assignedGpuBus ?? null,
+      gpuMode: config.gpuMode ?? null,
+      gpuRenderNode: config.gpuRenderNode ?? null,
       // QEMU configuration fields
       bridge: config.bridge ?? null,
       machineType: config.machineType ?? null,

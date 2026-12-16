@@ -15,7 +15,7 @@
 import { EventEmitter } from 'events'
 import { mkdir, readFile, writeFile, rm, stat, readdir, rename, unlink, copyFile, open } from 'fs/promises'
 import { randomUUID } from 'crypto'
-import { join, dirname, resolve as resolvePath, basename } from 'path'
+import { join, dirname, resolve as resolvePath, basename, sep } from 'path'
 
 import { QemuImgService } from '../storage/QemuImgService'
 import { SnapshotManager } from '../storage/SnapshotManager'
@@ -154,6 +154,13 @@ export interface BackupServiceEvents {
 }
 
 // ---------------------------------------------------------------------------
+// Security constants
+// ---------------------------------------------------------------------------
+
+/** Strict allowlist for backupId and vmId path segments (prevents path traversal). */
+const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
+
+// ---------------------------------------------------------------------------
 // BackupService
 // ---------------------------------------------------------------------------
 
@@ -189,6 +196,30 @@ export class BackupService extends EventEmitter {
     return resolvePath(path)
   }
 
+  /** Validates an identifier used as a filesystem path segment. */
+  private assertSafeId (id: string, fieldName: string): void {
+    if (typeof id !== 'string' || !SAFE_ID_RE.test(id)) {
+      throw new BackupError(
+        BackupErrorCode.INVALID_CONFIG,
+        `Invalid ${fieldName}: must match ${SAFE_ID_RE.source}`
+      )
+    }
+  }
+
+  /** Ensures `targetPath` resolves strictly inside `rootDir`. */
+  private assertConfinedPath (rootDir: string, targetPath: string, label: string): string {
+    const resolvedRoot = resolvePath(rootDir)
+    const resolvedTarget = resolvePath(targetPath)
+    const prefix = resolvedRoot.endsWith(sep) ? resolvedRoot : resolvedRoot + sep
+    if (!resolvedTarget.startsWith(prefix)) {
+      throw new BackupError(
+        BackupErrorCode.INVALID_DESTINATION,
+        `${label} resolves outside allowed root directory`
+      )
+    }
+    return resolvedTarget
+  }
+
   // =========================================================================
   // Public API
   // =========================================================================
@@ -217,7 +248,10 @@ export class BackupService extends EventEmitter {
     const backupId = randomUUID()
     const startTime = Date.now()
     const compression = config.compression ?? DEFAULT_BACKUP_COMPRESSION
-    const destDir = join(config.destinationDir, backupId)
+    const baseDestDir = (config.destinationDir && config.destinationDir.trim().length > 0)
+      ? config.destinationDir
+      : this.assertConfinedPath(this.backupRootDir, join(this.backupRootDir, config.vmId), 'VM backup directory')
+    const destDir = this.assertConfinedPath(baseDestDir, join(baseDestDir, backupId), 'backup destination')
 
     // Create destination directory
     await mkdir(destDir, { recursive: true })
@@ -449,7 +483,8 @@ export class BackupService extends EventEmitter {
    * @returns Array of BackupMetadata for the VM.
    */
   async listBackups (vmId: string): Promise<BackupMetadata[]> {
-    const vmBackupDir = join(this.backupRootDir, vmId)
+    this.assertSafeId(vmId, 'vmId')
+    const vmBackupDir = this.assertConfinedPath(this.backupRootDir, join(this.backupRootDir, vmId), 'VM backup directory')
     const backups: BackupMetadata[] = []
 
     let entries: string[]
@@ -486,7 +521,9 @@ export class BackupService extends EventEmitter {
    * @param vmId - The VM identifier the backup belongs to.
    */
   async deleteBackup (backupId: string, vmId: string): Promise<void> {
-    const backupDir = join(this.backupRootDir, vmId, backupId)
+    this.assertSafeId(vmId, 'vmId')
+    this.assertSafeId(backupId, 'backupId')
+    const backupDir = this.assertConfinedPath(this.backupRootDir, join(this.backupRootDir, vmId, backupId), 'backup directory')
 
     // Check the backup exists
     try {
@@ -550,9 +587,16 @@ export class BackupService extends EventEmitter {
    * @throws BackupError if the backup is not found or manifest is invalid.
    */
   async getBackupMetadata (backupId: string, vmIdHint?: string): Promise<BackupMetadata> {
+    this.assertSafeId(backupId, 'backupId')
+
     // If vmId is known, try direct path first
     if (vmIdHint) {
-      const manifestPath = join(this.backupRootDir, vmIdHint, backupId, BACKUP_MANIFEST_FILENAME)
+      this.assertSafeId(vmIdHint, 'vmIdHint')
+      const manifestPath = this.assertConfinedPath(
+        this.backupRootDir,
+        join(this.backupRootDir, vmIdHint, backupId, BACKUP_MANIFEST_FILENAME),
+        'backup manifest'
+      )
       try {
         const raw = await readFile(manifestPath, 'utf-8')
         return JSON.parse(raw) as BackupMetadata
@@ -565,7 +609,14 @@ export class BackupService extends EventEmitter {
     try {
       const vmDirs = await readdir(this.backupRootDir)
       for (const vmDir of vmDirs) {
-        const manifestPath = join(this.backupRootDir, vmDir, backupId, BACKUP_MANIFEST_FILENAME)
+        if (!SAFE_ID_RE.test(vmDir)) {
+          continue
+        }
+        const manifestPath = this.assertConfinedPath(
+          this.backupRootDir,
+          join(this.backupRootDir, vmDir, backupId, BACKUP_MANIFEST_FILENAME),
+          'backup manifest'
+        )
         try {
           const raw = await readFile(manifestPath, 'utf-8')
           return JSON.parse(raw) as BackupMetadata
@@ -870,31 +921,31 @@ export class BackupService extends EventEmitter {
       const backupPath = join(destDir, backupFileName)
 
       this.debug.log(
-        `INCREMENTAL backup: creating overlay for disk ${i + 1}/${config.diskPaths.length}`
+        `INCREMENTAL backup: capturing disk ${i + 1}/${config.diskPaths.length} (parent=${parentDiskBackupPath})`
       )
 
       // L245: serialize per-source-disk.
       await this.imageLock.runExclusive(this.imageKey(sourcePath), async () => {
         const sourceInfo = await this.qemuImg.getImageInfo(readPath)
 
-        // Create a qcow2 overlay with the parent backup as the backing file
-        const args = ['create', '-f', 'qcow2', '-b', parentDiskBackupPath, '-F', 'qcow2', '--', backupPath]
-        await this.executor.execute('qemu-img', args, { timeoutMs: 0 })
+        // Without QEMU dirty bitmaps, creating a bare `qemu-img create -b` overlay
+        // produces an empty 0-byte delta that silently loses all changes since the
+        // parent backup. Instead, convert the source image cleanly into a complete
+        // qcow2 image (with optional native qcow2 compression) so no data is ever
+        // lost, and omit `backingFile` since the output image is self-contained.
+        await this.qemuImg.convertImage({
+          sourcePath: readPath,
+          destPath: backupPath,
+          destFormat: 'qcow2',
+          compress: compression === BackupCompression.QCOW2
+        })
 
-        // Optionally apply compression to the overlay
-        if (compression === BackupCompression.QCOW2) {
-          await this.qemuImg.convertImage({
-            sourcePath: backupPath,
-            destPath: backupPath + '.tmp',
-            destFormat: 'qcow2',
-            compress: true
-          })
-          // Replace original with compressed version
-          await this.executor.execute('mv', [backupPath + '.tmp', backupPath], { timeoutMs: 0 })
+        let effectiveBackupPath = backupPath
+        if (compression === BackupCompression.GZIP) {
+          effectiveBackupPath = await this.gzipFile(backupPath)
         }
 
-        const diskInfo = await this.buildDiskInfo(sourcePath, backupPath, sourceInfo.actualSize, 'qcow2')
-        diskInfo.backingFile = parentDiskBackupPath
+        const diskInfo = await this.buildDiskInfo(sourcePath, effectiveBackupPath, sourceInfo.actualSize, 'qcow2')
         metadata.disks.push(diskInfo)
         metadata.totalSize += diskInfo.backupSize
         metadata.totalOriginalSize += diskInfo.originalSize
@@ -1178,6 +1229,7 @@ export class BackupService extends EventEmitter {
     if (!config.vmId || config.vmId.trim().length === 0) {
       throw new BackupError(BackupErrorCode.INVALID_CONFIG, 'vmId is required')
     }
+    this.assertSafeId(config.vmId, 'vmId')
 
     if (!config.diskPaths || config.diskPaths.length === 0) {
       throw new BackupError(
@@ -1197,12 +1249,15 @@ export class BackupService extends EventEmitter {
       }
     }
 
-    if (config.type === BackupType.INCREMENTAL && !config.parentBackupId) {
-      throw new BackupError(
-        BackupErrorCode.PARENT_NOT_FOUND,
-        'parentBackupId is required for INCREMENTAL backups',
-        { vmId: config.vmId }
-      )
+    if (config.type === BackupType.INCREMENTAL) {
+      if (!config.parentBackupId) {
+        throw new BackupError(
+          BackupErrorCode.PARENT_NOT_FOUND,
+          'parentBackupId is required for INCREMENTAL backups',
+          { vmId: config.vmId }
+        )
+      }
+      this.assertSafeId(config.parentBackupId, 'parentBackupId')
     }
   }
 
@@ -1359,7 +1414,7 @@ export class BackupService extends EventEmitter {
     try {
       // Disk-sized decompression — no timeout (would otherwise be killed on a
       // multi-GB image, aborting the restore).
-      await this.executor.execute('gunzip', ['-f', tmpGz], { timeoutMs: 0 })
+      await this.executor.execute('gunzip', ['-f', '--', tmpGz], { timeoutMs: 0 })
     } catch (error) {
       await this.safeUnlink(tmpGz)
       throw error
@@ -1381,7 +1436,7 @@ export class BackupService extends EventEmitter {
    */
   private async gzipFile (filePath: string): Promise<string> {
     // Disk-sized compression — no timeout (a multi-GB image takes minutes).
-    await this.executor.execute('gzip', ['-f', filePath], { timeoutMs: 0 })
+    await this.executor.execute('gzip', ['-f', '--', filePath], { timeoutMs: 0 })
     const gzPath = `${filePath}.gz`
     this.debug.log(`Gzipped: ${filePath} -> ${gzPath}`)
     return gzPath

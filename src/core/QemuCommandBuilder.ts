@@ -1,3 +1,4 @@
+import fs from 'fs'
 import path from 'path'
 import {
   MachineType,
@@ -6,14 +7,17 @@ import {
   NetworkOptions,
   SpiceOptions,
   VncOptions,
+  VirtioGpuGlOptions,
   BootDevice,
   QemuProcessOptions,
   validatePciAddress
 } from '../types/qemu.types'
 import { SpiceConfig } from '../display/SpiceConfig'
 import { VncConfig } from '../display/VncConfig'
+import { DisplayProviderResult } from '../display/DisplayProvider'
 import { CpuPinningAdapter, PinningStrategy, CpuPinningResult } from '../cpu/CpuPinningAdapter'
 import { assertSafeOptionValue, assertSafePath, assertInEnum } from '../utils/qemuArgSafety'
+import { ROMS_DIR } from '../config/systemPaths'
 
 /** Whitelists for per-disk enum fields — values that splice into the -drive
  *  comma-list (e.g. cache='none,readonly=on') must never be free-form. */
@@ -50,7 +54,7 @@ export interface QemuCommandWithPinning extends QemuCommand {
  * It supports all essential QEMU options for VM management.
  */
 export class QemuCommandBuilder {
-  private static readonly ALLOWED_ROM_DIR = '/var/lib/infinization/roms/'
+  private static readonly ALLOWED_ROM_DIR = ROMS_DIR.endsWith(path.sep) ? ROMS_DIR : ROMS_DIR + path.sep
 
   private binary: string = 'qemu-system-x86_64'
   private args: string[] = []
@@ -107,13 +111,44 @@ export class QemuCommandBuilder {
     assertSafePath(romfile, 'gpuRomfile')
     const normalizedPath = path.resolve(romfile)
     assertSafePath(normalizedPath, 'gpuRomfile')
-    if (!normalizedPath.startsWith(QemuCommandBuilder.ALLOWED_ROM_DIR)) {
+
+    // Resolve symlinks via realpathSync so a symlink inside ALLOWED_ROM_DIR cannot
+    // escape to an arbitrary host file. Fall back to resolving the parent dir if the
+    // file does not exist yet (e.g., dry-run command construction), then lexical check.
+    let effectivePath = normalizedPath
+    try {
+      effectivePath = fs.realpathSync(normalizedPath)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') {
+        try {
+          const realParent = fs.realpathSync(path.dirname(normalizedPath))
+          effectivePath = path.join(realParent, path.basename(normalizedPath))
+        } catch {
+          effectivePath = normalizedPath
+        }
+      } else {
+        throw new Error(`Failed to resolve ROM file path '${romfile}': ${(err as Error).message}`)
+      }
+    }
+
+    assertSafePath(effectivePath, 'gpuRomfile')
+
+    let allowedRoot = path.resolve(QemuCommandBuilder.ALLOWED_ROM_DIR)
+    try {
+      allowedRoot = fs.realpathSync(allowedRoot)
+    } catch {
+      // Directory may not exist yet on non-host environments
+    }
+    const allowedPrefix = allowedRoot.endsWith(path.sep) ? allowedRoot : allowedRoot + path.sep
+
+    if (!effectivePath.startsWith(allowedPrefix)) {
       throw new Error(
         `ROM file must be in ${QemuCommandBuilder.ALLOWED_ROM_DIR}. ` +
         `Attempted path: ${romfile}`
       )
     }
-    return normalizedPath
+    return effectivePath
   }
 
   /**
@@ -130,14 +165,29 @@ export class QemuCommandBuilder {
    * @param options - Optional machine options (accel, kernelIrqchip)
    */
   setMachine (type: MachineType, options?: MachineOptions): this {
-    let machineArg = type
+    let machineArg = assertSafeOptionValue(type, 'machine.type')
     if (options?.accel) {
-      machineArg += `,accel=${options.accel}`
+      machineArg += `,accel=${assertSafeOptionValue(options.accel, 'machine.accel')}`
     }
     if (options?.kernelIrqchip) {
-      machineArg += `,kernel-irqchip=${options.kernelIrqchip}`
+      machineArg += `,kernel-irqchip=${assertSafeOptionValue(options.kernelIrqchip, 'machine.kernelIrqchip')}`
+    }
+    if (options?.memoryBackend) {
+      machineArg += `,memory-backend=${assertSafeOptionValue(options.memoryBackend, 'machine.memoryBackend')}`
     }
     this.args.push('-machine', machineArg)
+    return this
+  }
+
+  /**
+   * Add a shared memfd memory backend object (required for VirtIO-GPU blob / Venus Vulkan passthrough)
+   */
+  addSharedMemfdBackend (id: string, sizeGB: number): this {
+    const safeId = assertSafeOptionValue(id, 'memoryBackend.id')
+    if (!Number.isFinite(sizeGB) || sizeGB <= 0) {
+      throw new Error(`Invalid RAM size for memfd backend: ${sizeGB}`)
+    }
+    this.args.push('-object', `memory-backend-memfd,id=${safeId},size=${sizeGB}G,share=on`)
     return this
   }
 
@@ -400,6 +450,59 @@ export class QemuCommandBuilder {
     }
     this.args.push('-vnc', vncArg)
     this.args.push('-vga', 'std')
+    return this
+  }
+
+  /**
+   * Add VirtIO-GPU GL (shared GPU / InfiniGPU) display device and host GL backend.
+   *
+   * Emits `-vga none`, `-device virtio-vga-gl[,venus=on,blob=on][,hostmem=...]`,
+   * and `-display egl-headless,rendernode=<renderNode>` (or `dbus,gl=on,...`).
+   *
+   * @param options - VirtIO-GPU GL configuration options
+   * @returns this for method chaining
+   */
+  addVirtioGpuGl (options: VirtioGpuGlOptions): this {
+    const safeRenderNode = assertSafePath(options.renderNode, 'virtioGpuGl.renderNode')
+
+    // Disable QEMU's default VGA to prevent dual VGA devices
+    this.args.push('-vga', 'none')
+
+    const deviceParts = ['virtio-vga-gl']
+    if (options.enableVenus) {
+      deviceParts.push('venus=on', 'blob=on')
+    }
+    if (options.hostmemMB !== undefined && Number.isInteger(options.hostmemMB) && options.hostmemMB > 0) {
+      deviceParts.push(`hostmem=${options.hostmemMB}M`)
+    }
+    this.args.push('-device', deviceParts.join(','))
+
+    const backend = options.displayBackend ?? 'egl-headless'
+    if (backend === 'dbus') {
+      const dbusParts = ['dbus', 'gl=on', `rendernode=${safeRenderNode}`]
+      if (options.dbusAddr) {
+        dbusParts.push(`addr=${assertSafeOptionValue(options.dbusAddr, 'virtioGpuGl.dbusAddr')}`)
+      }
+      this.args.push('-display', dbusParts.join(','))
+    } else {
+      this.args.push('-display', `egl-headless,rendernode=${safeRenderNode}`)
+    }
+
+    return this
+  }
+
+  /**
+   * Apply a DisplayProviderResult (from SpiceDisplayProvider or InfiniGpuDisplayProvider),
+   * appending its generated QEMU arguments and attaching the SPICE vdagent virtio-serial
+   * channel when requested.
+   */
+  applyDisplayProviderResult (result: DisplayProviderResult): this {
+    this.args.push(...result.args)
+    if (result.attachSpiceAgent) {
+      this.ensureVirtioSerial()
+      this.args.push('-device', 'virtserialport,chardev=spicechannel0,name=com.redhat.spice.0')
+      this.args.push('-chardev', 'spicevmc,id=spicechannel0,name=vdagent')
+    }
     return this
   }
 

@@ -135,7 +135,8 @@ export class InstallationMonitor extends EventEmitter {
   }
 
   /**
-   * Stops the installation monitor
+   * Stops the installation monitor and settles any pending start() promise so
+   * callers awaiting start() never hang indefinitely.
    */
   public stop (): void {
     if (!this.running) {
@@ -143,6 +144,30 @@ export class InstallationMonitor extends EventEmitter {
     }
 
     this.debug.log('Stopping installation monitor')
+    this.cleanupMonitor()
+
+    if (this.resolveMonitor) {
+      const resolve = this.resolveMonitor
+      this.resolveMonitor = null
+      this.rejectMonitor = null
+      const error = new UnattendedError(
+        UnattendedErrorCode.MONITORING_ERROR,
+        'Installation monitor stopped'
+      )
+      resolve({
+        success: false,
+        isoPath: '',
+        duration: this.getElapsedTime(),
+        phases: this.phases,
+        error
+      })
+    }
+  }
+
+  /**
+   * Internal teardown shared by stop(), completeInstallation(), and failInstallation().
+   */
+  private cleanupMonitor (): void {
     this.running = false
     this.detachEventListeners()
     this.clearTimers()
@@ -402,7 +427,7 @@ export class InstallationMonitor extends EventEmitter {
     }
 
     this.updatePhase('completed', 'Installation completed successfully')
-    this.stop()
+    this.cleanupMonitor()
 
     const result: InstallationResult = {
       success,
@@ -429,7 +454,7 @@ export class InstallationMonitor extends EventEmitter {
     }
 
     this.updatePhase('failed', error.message, error)
-    this.stop()
+    this.cleanupMonitor()
 
     const result: InstallationResult = {
       success: false,

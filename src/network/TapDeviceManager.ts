@@ -19,6 +19,9 @@ const CREATE_RETRY_DELAY_MS = 500
  */
 const CREATE_GRACE_MS = 60_000
 
+/** Linux interface names: max 15 chars, restricted charset (no whitespace/shell metachars). */
+const IFNAME_RE = /^[A-Za-z0-9_.-]{1,15}$/
+
 /**
  * TapDeviceManager manages TAP network devices for VMs.
  * Uses safe command execution via spawn (no shell concatenation).
@@ -50,6 +53,13 @@ export class TapDeviceManager {
     this.debug = new Debugger('tap-device')
   }
 
+  /** Validates a Linux interface name before passing to `ip` / `ethtool`. */
+  private assertValidInterfaceName (name: string, label: string = 'interface name'): void {
+    if (typeof name !== 'string' || !IFNAME_RE.test(name)) {
+      throw new Error(`Invalid ${label}: "${String(name)}" (must match ${IFNAME_RE})`)
+    }
+  }
+
   /** Records that a TAP was just created, starting its cleanup grace window. */
   private static markCreated (tapName: string): void {
     TapDeviceManager.recentlyCreated.set(tapName, Date.now())
@@ -77,18 +87,17 @@ export class TapDeviceManager {
    * @throws Error if device creation fails after all retries
    */
   async create (vmId: string, bridge?: string): Promise<string> {
+    if (bridge !== undefined) {
+      this.assertValidInterfaceName(bridge, 'bridge name')
+    }
     const tapName = this.generateTapName(vmId)
+    this.assertValidInterfaceName(tapName, 'TAP device name')
     this.debug.log(`Creating TAP device: ${tapName} for VM: ${vmId}${bridge ? ` (bridge: ${bridge})` : ''}`)
 
-    // Proactively clean up any orphaned TAP devices before creating new ones
-    // This handles TAP devices left behind by crashed/killed QEMU processes
-    this.debug.log('Running orphaned TAP device cleanup before creation')
-    const cleanupStats = await this.cleanupOrphanedTapDevices()
-    if (cleanupStats.cleaned > 0) {
-      this.debug.log(`Cleaned ${cleanupStats.cleaned} orphaned TAP devices before creating ${tapName}`)
-    }
-
-    // Check if device already exists (orphaned from previous run) and clean it up
+    // Do NOT run a global cleanupOrphanedTapDevices() sweep here: stopped VMs keep
+    // their persistent TAP devices detached (persist on + no carrier) for reuse on
+    // restart, and a global sweep during another VM's create() would delete them.
+    // Only clean up THIS VM's own target TAP if a stale copy already exists.
     if (await this.exists(tapName)) {
       this.debug.log(`TAP device ${tapName} already exists (orphaned), cleaning up first`)
       await this.destroy(tapName)
@@ -137,6 +146,10 @@ export class TapDeviceManager {
    * @throws Error if configuration fails
    */
   async configure (tapName: string, bridge?: string): Promise<void> {
+    this.assertValidInterfaceName(tapName, 'TAP device name')
+    if (bridge !== undefined) {
+      this.assertValidInterfaceName(bridge, 'bridge name')
+    }
     this.debug.log(`Configuring TAP device: ${tapName}${bridge ? ` with bridge: ${bridge}` : ''}`)
 
     try {
@@ -171,6 +184,7 @@ export class TapDeviceManager {
    * @throws Error if destruction fails (but handles non-existent devices gracefully)
    */
   async destroy (tapName: string): Promise<void> {
+    this.assertValidInterfaceName(tapName, 'TAP device name')
     this.debug.log(`Destroying TAP device: ${tapName}`)
 
     // First check if device exists
@@ -219,6 +233,7 @@ export class TapDeviceManager {
    * @param tapName - The TAP device name to bring down
    */
   async bringDown (tapName: string): Promise<void> {
+    this.assertValidInterfaceName(tapName, 'TAP device name')
     this.debug.log(`Bringing down TAP device: ${tapName}`)
 
     try {
@@ -246,6 +261,7 @@ export class TapDeviceManager {
    * @param tapName - The TAP device name to detach
    */
   async detachFromBridge (tapName: string): Promise<void> {
+    this.assertValidInterfaceName(tapName, 'TAP device name')
     this.debug.log(`Detaching TAP device ${tapName} from bridge`)
 
     if (!await this.exists(tapName)) {
@@ -284,6 +300,8 @@ export class TapDeviceManager {
    * @throws Error if device doesn't exist or attachment fails
    */
   async attachToBridge (tapName: string, bridge: string): Promise<void> {
+    this.assertValidInterfaceName(tapName, 'TAP device name')
+    this.assertValidInterfaceName(bridge, 'bridge name')
     this.debug.log(`Attaching TAP device ${tapName} to bridge ${bridge}`)
 
     if (!await this.exists(tapName)) {
@@ -311,6 +329,7 @@ export class TapDeviceManager {
    * @returns true if device exists, false otherwise
    */
   async exists (tapName: string): Promise<boolean> {
+    this.assertValidInterfaceName(tapName, 'TAP device name')
     this.debug.log(`Checking if TAP device exists: ${tapName}`)
 
     try {
@@ -332,6 +351,7 @@ export class TapDeviceManager {
    * @returns true if device has carrier, false otherwise
    */
   async hasCarrier (tapName: string): Promise<boolean> {
+    this.assertValidInterfaceName(tapName, 'TAP device name')
     this.debug.log(`Checking carrier status for TAP device: ${tapName}`)
 
     try {
@@ -419,6 +439,7 @@ export class TapDeviceManager {
    * @returns true if device is orphaned, false otherwise
    */
   async isOrphaned (tapName: string): Promise<boolean> {
+    this.assertValidInterfaceName(tapName, 'TAP device name')
     this.debug.log(`Checking if ${tapName} is orphaned...`)
 
     // Check if device exists
@@ -442,13 +463,23 @@ export class TapDeviceManager {
       const hasPersist = output.includes('persist on')
       this.debug.log(`Device ${tapName} has persist flag: ${hasPersist}`)
 
-      if (hasPersist) {
-        this.debug.log(`Device ${tapName} is ORPHANED (persist on + no carrier)`)
-        return true
-      } else {
+      if (!hasPersist) {
         this.debug.log(`Device ${tapName} is not persistent, will auto-cleanup`)
         return false
       }
+
+      // A cleanly stopped VM's persistent TAP is detached from its bridge (no `master`)
+      // and administratively DOWN. Do NOT treat it as orphaned — only flag a persistent
+      // TAP that is still attached to a bridge or administratively UP without carrier.
+      const isAttachedToBridge = /\bmaster\s+\S+/.test(output)
+      const isAdminUp = /<[^>]*\bUP\b[^>]*>/.test(output)
+      if (!isAttachedToBridge && !isAdminUp) {
+        this.debug.log(`Device ${tapName} is a detached persistent TAP (stopped VM), not orphaned`)
+        return false
+      }
+
+      this.debug.log(`Device ${tapName} is ORPHANED (persist on + no carrier + attached/up)`)
+      return true
     } catch (error) {
       this.debug.log(`Failed to check persist flag for ${tapName}: ${error instanceof Error ? error.message : String(error)}`)
       return false
@@ -505,6 +536,7 @@ export class TapDeviceManager {
    * @returns The full output of `ip link show` for the device, or error message
    */
   async getDeviceState (tapName: string): Promise<string> {
+    this.assertValidInterfaceName(tapName, 'interface name')
     try {
       const output = await this.executor.execute('ip', ['link', 'show', tapName])
       return output.trim()

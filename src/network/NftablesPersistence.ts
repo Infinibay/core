@@ -20,20 +20,21 @@
  */
 
 import { promises as fs } from 'fs'
-import { dirname } from 'path'
+import { randomBytes } from 'crypto'
 import { CommandExecutor } from '@utils/commandExecutor'
 import { Debugger } from '@utils/debug'
 import {
   INFINIZATION_TABLE_NAME,
   INFINIZATION_TABLE_FAMILY
 } from '../types/firewall.types'
+import { NFTABLES_PERSIST_DIR, NFT_BINARY } from '../config/systemPaths'
 
 // ============================================================================
 // Constants
 // ============================================================================
 
 /** Directory for nftables persistence files */
-export const NFTABLES_PERSISTENCE_DIR = '/etc/infinization/nftables'
+export const NFTABLES_PERSISTENCE_DIR = NFTABLES_PERSIST_DIR
 
 /** Main ruleset file containing the full infinization table */
 export const NFTABLES_MAIN_FILE = `${NFTABLES_PERSISTENCE_DIR}/infinization.nft`
@@ -151,12 +152,17 @@ export class NftablesPersistence {
           await this.createBackup(mainFile)
         }
 
-        // Write ruleset atomically (write to temp, then rename)
-        const tempFile = `${mainFile}.tmp`
+        // Write ruleset atomically (write to unique temp with 0o600, then rename)
+        const tempFile = `${mainFile}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
         const content = this.formatRulesetForExport(ruleset, timestamp)
 
-        await fs.writeFile(tempFile, content, { mode: 0o644 })
-        await fs.rename(tempFile, mainFile)
+        await fs.writeFile(tempFile, content, { mode: 0o600 })
+        try {
+          await fs.rename(tempFile, mainFile)
+        } catch (renameError) {
+          await fs.unlink(tempFile).catch(() => undefined)
+          throw renameError
+        }
 
         this.debug.log(`Rules exported to ${mainFile}`)
 
@@ -202,39 +208,49 @@ export class NftablesPersistence {
     this.debug.log('Restoring nftables rules from disk')
 
     try {
-      // Check if file exists
-      const exists = await this.fileExists(mainFile)
-      if (!exists) {
-        this.debug.log('No persistence file found, nothing to restore')
+      if (this.config.useLocking) {
+        await this.acquireLock()
+      }
+
+      try {
+        // Check if file exists
+        const exists = await this.fileExists(mainFile)
+        if (!exists) {
+          this.debug.log('No persistence file found, nothing to restore')
+          return {
+            success: true,
+            rulesLoaded: false,
+            timestamp,
+            error: 'No persistence file exists'
+          }
+        }
+
+        // Read and validate file
+        const content = await fs.readFile(mainFile, 'utf-8')
+        if (!this.validateRulesetFormat(content)) {
+          this.debug.log('error', 'Invalid ruleset format in persistence file')
+          return {
+            success: false,
+            rulesLoaded: false,
+            timestamp,
+            error: 'Invalid ruleset format'
+          }
+        }
+
+        // Load rules
+        await this.executor.execute('nft', ['-f', mainFile])
+
+        this.debug.log('Rules restored successfully')
+
         return {
           success: true,
-          rulesLoaded: false,
-          timestamp,
-          error: 'No persistence file exists'
+          rulesLoaded: true,
+          timestamp
         }
-      }
-
-      // Read and validate file
-      const content = await fs.readFile(mainFile, 'utf-8')
-      if (!this.validateRulesetFormat(content)) {
-        this.debug.log('error', 'Invalid ruleset format in persistence file')
-        return {
-          success: false,
-          rulesLoaded: false,
-          timestamp,
-          error: 'Invalid ruleset format'
+      } finally {
+        if (this.config.useLocking) {
+          await this.releaseLock()
         }
-      }
-
-      // Load rules
-      await this.executor.execute('nft', ['-f', mainFile])
-
-      this.debug.log('Rules restored successfully')
-
-      return {
-        success: true,
-        rulesLoaded: true,
-        timestamp
       }
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : String(error)
@@ -313,30 +329,59 @@ export class NftablesPersistence {
     this.debug.log('Rolling back to backup ruleset')
 
     try {
-      const exists = await this.fileExists(backupFile)
-      if (!exists) {
-        this.debug.log('No backup file found')
-        return {
-          success: false,
-          rulesLoaded: false,
-          timestamp,
-          error: 'No backup file exists'
-        }
+      if (this.config.useLocking) {
+        await this.acquireLock()
       }
 
-      // Load backup rules
-      await this.executor.execute('nft', ['-f', backupFile])
+      try {
+        const exists = await this.fileExists(backupFile)
+        if (!exists) {
+          this.debug.log('No backup file found')
+          return {
+            success: false,
+            rulesLoaded: false,
+            timestamp,
+            error: 'No backup file exists'
+          }
+        }
 
-      // Copy backup to main file
-      const mainFile = `${this.config.persistenceDir}/infinization.nft`
-      await fs.copyFile(backupFile, mainFile)
+        // Validate backup ruleset before applying
+        const content = await fs.readFile(backupFile, 'utf-8')
+        if (!this.validateRulesetFormat(content)) {
+          this.debug.log('error', 'Invalid ruleset format in backup file')
+          return {
+            success: false,
+            rulesLoaded: false,
+            timestamp,
+            error: 'Invalid ruleset format in backup file'
+          }
+        }
 
-      this.debug.log('Rolled back to backup successfully')
+        // Load backup rules
+        await this.executor.execute('nft', ['-f', backupFile])
 
-      return {
-        success: true,
-        rulesLoaded: true,
-        timestamp
+        // Copy backup to main file atomically with restrictive permissions
+        const mainFile = `${this.config.persistenceDir}/infinization.nft`
+        const tempFile = `${mainFile}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+        await fs.writeFile(tempFile, content, { mode: 0o600 })
+        try {
+          await fs.rename(tempFile, mainFile)
+        } catch (renameError) {
+          await fs.unlink(tempFile).catch(() => undefined)
+          throw renameError
+        }
+
+        this.debug.log('Rolled back to backup successfully')
+
+        return {
+          success: true,
+          rulesLoaded: true,
+          timestamp
+        }
+      } finally {
+        if (this.config.useLocking) {
+          await this.releaseLock()
+        }
       }
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : String(error)
@@ -425,12 +470,14 @@ export class NftablesPersistence {
    */
   private formatRulesetForExport (ruleset: string, timestamp: Date): string {
     const header = [
-      '#!/usr/sbin/nft -f',
+      `#!${NFT_BINARY} -f`,
       '#',
       '# Infinization nftables rules',
       `# Exported: ${timestamp.toISOString()}`,
       '# DO NOT EDIT - This file is managed by infinization',
       '#',
+      `add table ${INFINIZATION_TABLE_FAMILY} ${INFINIZATION_TABLE_NAME}`,
+      `flush table ${INFINIZATION_TABLE_FAMILY} ${INFINIZATION_TABLE_NAME}`,
       ''
     ].join('\n')
 
