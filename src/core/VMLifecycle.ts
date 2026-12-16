@@ -461,7 +461,7 @@ export class VMLifecycle {
       const effectiveNetworkModel = this.validator.validateNetworkModel(presetNetworkModel)
       // Calculate network queues: explicit config takes precedence, otherwise auto-calculate from CPU cores
       const effectiveNetworkQueues = this.validator.calculateNetworkQueues(config.cpuCores, presetNetworkQueues)
-      const effectiveMemoryBalloon = config.memoryBalloon ?? false
+      const effectiveMemoryBalloon = config.memoryBalloon !== false
 
       // Validate UEFI firmware at creation time - coerce invalid paths to BIOS mode (null)
       // This ensures the database always reflects the actual boot mode that will be used
@@ -1179,7 +1179,7 @@ export class VMLifecycle {
       const effectiveDiskBus = this.validator.validateDiskBus(vmConfig.configuration?.diskBus)
       const effectiveDiskCacheMode = this.validator.validateDiskCacheMode(vmConfig.configuration?.diskCacheMode)
       const effectiveNetworkModel = this.validator.validateNetworkModel(vmConfig.configuration?.networkModel)
-      const effectiveMemoryBalloon = vmConfig.configuration?.memoryBalloon ?? false
+      const effectiveMemoryBalloon = vmConfig.configuration?.memoryBalloon !== false
 
       // Base QEMU build options shared across spawn attempts (displayPort varies).
       const qemuBuildConfig = {
@@ -2127,6 +2127,121 @@ export class VMLifecycle {
     }
   }
 
+  /**
+   * Adjusts a running VM's memory balloon target size live via QMP.
+   *
+   * @param vmId - VM identifier
+   * @param targetMB - Target memory size in MB (finite integer, >= 512 and <= ramGB * 1024)
+   * @returns Actual memory reported by the balloon device and requested target in MB
+   * @throws LifecycleError on invalid bounds, missing VM, non-running state, or QMP failure
+   */
+  async setMemoryBalloon (vmId: string, targetMB: number): Promise<{ actualMB: number; targetMB: number }> {
+    this.debug.log(`Setting memory balloon for VM ${vmId} to ${targetMB}MB`)
+
+    if (typeof targetMB !== 'number' || !Number.isFinite(targetMB) || !Number.isInteger(targetMB) || targetMB < 512) {
+      throw new LifecycleError(
+        LifecycleErrorCode.INVALID_CONFIG,
+        `Invalid memory balloon target: ${targetMB}MB. Must be a finite integer >= 512 MB.`,
+        vmId,
+        { targetMB, minMB: 512 }
+      )
+    }
+
+    try {
+      const vmConfig = await this.prisma.findMachineWithConfig(vmId)
+      if (!vmConfig) {
+        throw new LifecycleError(
+          LifecycleErrorCode.VM_NOT_FOUND,
+          `VM not found: ${vmId}`,
+          vmId
+        )
+      }
+
+      const maxMB = vmConfig.ramGB * 1024
+      if (!Number.isFinite(maxMB) || maxMB <= 0) {
+        throw new LifecycleError(
+          LifecycleErrorCode.INVALID_CONFIG,
+          `VM ${vmId} has invalid allocated RAM configuration: ${vmConfig.ramGB}GB`,
+          vmId,
+          { ramGB: vmConfig.ramGB }
+        )
+      }
+
+      if (targetMB > maxMB) {
+        throw new LifecycleError(
+          LifecycleErrorCode.INVALID_CONFIG,
+          `Invalid memory balloon target: ${targetMB}MB exceeds allocated RAM (${maxMB}MB).`,
+          vmId,
+          { targetMB, maxMB }
+        )
+      }
+
+      if (vmConfig.status !== 'running') {
+        throw new LifecycleError(
+          LifecycleErrorCode.INVALID_STATE,
+          `Cannot adjust memory balloon for VM in state: ${vmConfig.status}`,
+          vmId,
+          { currentStatus: vmConfig.status }
+        )
+      }
+
+      const qmpSocketPath = vmConfig.configuration?.qmpSocketPath
+      if (!qmpSocketPath) {
+        throw new LifecycleError(
+          LifecycleErrorCode.QMP_ERROR,
+          'QMP socket path not found',
+          vmId
+        )
+      }
+
+      const targetBytes = targetMB * 1024 * 1024
+      const balloonInfo = await this.withQMPClient(vmId, qmpSocketPath, async (client) => {
+        await client.balloon(targetBytes)
+        return await client.queryBalloon()
+      })
+
+      const actualMB = Math.round(balloonInfo.actual / (1024 * 1024))
+      this.debug.log(`VM ${vmId} memory balloon adjusted: target=${targetMB}MB, actual=${actualMB}MB`)
+      return { actualMB, targetMB }
+    } catch (error) {
+      if (error instanceof LifecycleError) {
+        throw error
+      }
+      throw this.wrapError(error, LifecycleErrorCode.QMP_ERROR, vmId)
+    }
+  }
+
+  /**
+   * Queries the current memory balloon allocation of a running VM via QMP.
+   *
+   * @param vmId - VM identifier
+   * @returns Current actual and allocated memory in MB, or null if VM is not running or balloon is unavailable
+   */
+  async getMemoryBalloon (vmId: string): Promise<{ actualMB: number; allocatedMB: number } | null> {
+    this.debug.log(`Querying memory balloon for VM: ${vmId}`)
+
+    try {
+      const vmConfig = await this.prisma.findMachineWithConfig(vmId)
+      if (!vmConfig || vmConfig.status !== 'running') {
+        return null
+      }
+
+      const qmpSocketPath = vmConfig.configuration?.qmpSocketPath
+      if (!qmpSocketPath) {
+        return null
+      }
+
+      const allocatedMB = Math.round(vmConfig.ramGB * 1024)
+      const balloonInfo = await this.withQMPClient(vmId, qmpSocketPath, (client) => client.queryBalloon())
+      const actualMB = Math.round(balloonInfo.actual / (1024 * 1024))
+
+      return { actualMB, allocatedMB }
+    } catch (error) {
+      this.debug.log('warn', `Failed to query memory balloon for VM ${vmId}: ${error instanceof Error ? error.message : String(error)}`)
+      return null
+    }
+  }
+
   // ===========================================================================
   // Private Helper Methods
   // ===========================================================================
@@ -2439,8 +2554,8 @@ export class VMLifecycle {
       queues: effectiveNetworkQueues
     })
 
-    // Memory balloon for dynamic memory management
-    if (qemuConfig?.memoryBalloon === true) {
+    // Memory balloon for dynamic memory management (enabled by default unless explicitly disabled)
+    if (qemuConfig?.memoryBalloon !== false) {
       builder.addMemoryBalloon()
     }
 

@@ -59,6 +59,7 @@ export {
   SpiceOptions,
   VncOptions,
   VirtioGpuGlOptions,
+  MemoryBalloonOptions,
   QemuProcessOptions,
   // GPU Passthrough Types
   GpuPassthroughOptions,
@@ -92,6 +93,7 @@ export {
   QMPSpiceInfo,
   QMPSpiceChannel,
   QMPMemorySizeInfo,
+  QMPBalloonInfo,
   QMPClientOptions,
   QMPSocketOptions
 } from './types/qmp.types'

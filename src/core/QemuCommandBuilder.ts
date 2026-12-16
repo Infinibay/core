@@ -8,6 +8,7 @@ import {
   SpiceOptions,
   VncOptions,
   VirtioGpuGlOptions,
+  MemoryBalloonOptions,
   BootDevice,
   QemuProcessOptions,
   validatePciAddress
@@ -716,8 +717,17 @@ export class QemuCommandBuilder {
    *   .addDisk({ ... })
    * ```
    */
-  addMemoryBalloon (): this {
-    this.args.push('-device', 'virtio-balloon-pci')
+  addMemoryBalloon (options?: MemoryBalloonOptions): this {
+    const deflateOnOom = options?.deflateOnOom ?? true
+    const freePageReporting = options?.freePageReporting ?? true
+    const deviceParts = ['virtio-balloon-pci']
+    if (deflateOnOom) {
+      deviceParts.push('deflate-on-oom=on')
+    }
+    if (freePageReporting) {
+      deviceParts.push('free-page-reporting=on')
+    }
+    this.args.push('-device', deviceParts.join(','))
     return this
   }
 

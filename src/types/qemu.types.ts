@@ -217,6 +217,16 @@ export interface VirtioGpuGlOptions {
 }
 
 /**
+ * Options for VirtIO memory balloon device (virtio-balloon-pci)
+ */
+export interface MemoryBalloonOptions {
+  /** Automatically deflate balloon when guest experiences OOM pressure (default: true) */
+  deflateOnOom?: boolean
+  /** Report free guest pages back to the host hypervisor (default: true) */
+  freePageReporting?: boolean
+}
+
+/**
  * Options for QEMU process management
  */
 export interface QemuProcessOptions {

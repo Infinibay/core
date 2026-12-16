@@ -532,6 +532,32 @@ export class Infinization {
     return lifecycle.getStatus(vmId)
   }
 
+  /**
+   * Adjusts a running VM's memory balloon target size live via QMP.
+   *
+   * @param vmId - VM identifier
+   * @param targetMB - Target memory size in MB (finite integer, >= 512 and <= allocated RAM)
+   * @returns Actual and target memory in MB
+   */
+  async setMemoryBalloon (vmId: string, targetMB: number): Promise<{ actualMB: number; targetMB: number }> {
+    this.ensureInitialized()
+
+    return this.vmLock.runExclusive(vmId, () => this.createLifecycle().setMemoryBalloon(vmId, targetMB))
+  }
+
+  /**
+   * Queries the current memory balloon allocation of a running VM via QMP.
+   *
+   * @param vmId - VM identifier
+   * @returns Current actual and allocated memory in MB, or null if unavailable
+   */
+  async getMemoryBalloon (vmId: string): Promise<{ actualMB: number; allocatedMB: number } | null> {
+    this.ensureInitialized()
+
+    const lifecycle = this.createLifecycle()
+    return lifecycle.getMemoryBalloon(vmId)
+  }
+
   // ===========================================================================
   // Resource Access
   // ===========================================================================
