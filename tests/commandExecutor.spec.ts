@@ -42,7 +42,7 @@ describe('CommandExecutor (hardened)', () => {
   it('kills a child that floods stdout past maxBuffer', async () => {
     expect.assertions(1)
     try {
-      await exec.execute('sh', ['-c', 'yes AAAAAAAA'], { maxBuffer: 1024, timeoutMs: 5000 })
+      await exec.execute('yes', ['AAAAAAAA'], { maxBuffer: 1024, timeoutMs: 5000 })
     } catch (err) {
       expect(err).toBeInstanceOf(CommandExecutionError)
     }

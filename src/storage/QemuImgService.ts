@@ -11,6 +11,16 @@ import {
   StorageErrorCode
 } from '../types/storage.types'
 
+/** Strict allowlist for disk image formats passed to qemu-img `-f` / `-O`. */
+const ALLOWED_IMAGE_FORMATS: ReadonlySet<string> = new Set([
+  'qcow2',
+  'raw',
+  'vmdk',
+  'vdi',
+  'vpc',
+  'vhdx'
+])
+
 /** Strict allowlists for qcow2 `-o` sub-options (prevents option-splicing injection). */
 const ALLOWED_PREALLOCATION_MODES: ReadonlySet<string> = new Set([
   'off',
@@ -61,6 +71,14 @@ export class QemuImgService {
    */
   async createImage (options: CreateImageOptions): Promise<void> {
     const { path, sizeGB, format, clusterSize, preallocation, backingFile } = options
+    if (!ALLOWED_IMAGE_FORMATS.has(format)) {
+      throw new StorageError(
+        StorageErrorCode.INVALID_FORMAT,
+        `Invalid image format: "${String(format)}" (allowed: ${Array.from(ALLOWED_IMAGE_FORMATS).join(', ')})`,
+        path,
+        'qemu-img create'
+      )
+    }
     if (backingFile) {
       this.debug.log(`Creating ${format} thin clone: ${path} (backing: ${backingFile})`)
     } else {
@@ -316,6 +334,14 @@ export class QemuImgService {
    */
   async convertImage (options: ConvertImageOptions): Promise<void> {
     const { sourcePath, destPath, destFormat, compress } = options
+    if (!ALLOWED_IMAGE_FORMATS.has(destFormat)) {
+      throw new StorageError(
+        StorageErrorCode.INVALID_FORMAT,
+        `Invalid destination image format: "${String(destFormat)}" (allowed: ${Array.from(ALLOWED_IMAGE_FORMATS).join(', ')})`,
+        destPath,
+        'qemu-img convert'
+      )
+    }
     this.debug.log(`Converting image: ${sourcePath} -> ${destPath} (format: ${destFormat})`)
 
     try {

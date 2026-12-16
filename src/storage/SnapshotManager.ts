@@ -1,4 +1,4 @@
-import { CommandExecutor } from '@utils/commandExecutor'
+import { CommandExecutor, CommandExecutionError } from '@utils/commandExecutor'
 import { Debugger } from '@utils/debug'
 import {
   SnapshotInfo,
@@ -241,9 +241,16 @@ export class SnapshotManager {
       this.debug.log(`Snapshot '${snapshotName}' materialized to ${destPath}`)
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error)
+      const stderr = error instanceof CommandExecutionError
+        ? error.stderr
+        : (typeof (error as { stderr?: unknown })?.stderr === 'string'
+            ? (error as { stderr: string }).stderr
+            : errorMessage)
 
-      if (errorMessage.includes('not found') || errorMessage.includes('does not exist') ||
-          errorMessage.includes('Failed to load snapshot') || errorMessage.includes('snapshot')) {
+      if (stderr.includes('Could not find snapshot') ||
+          stderr.includes('No such snapshot') ||
+          stderr.includes('does not exist') ||
+          stderr.includes('Failed to load snapshot')) {
         throw new StorageError(
           StorageErrorCode.SNAPSHOT_NOT_FOUND,
           `Snapshot '${snapshotName}' not found in image ${sourcePath}`,

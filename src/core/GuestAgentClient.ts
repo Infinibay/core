@@ -54,6 +54,7 @@ export class GuestAgentClient {
   private pendingCommands: Map<string, PendingCommand> = new Map()
   private buffer = ''
   private debug: Debugger
+  private connectPromise: Promise<void> | null = null
 
   constructor (socketPath: string, options?: GuestAgentClientOptions) {
     this.socketPath = socketPath
@@ -63,10 +64,11 @@ export class GuestAgentClient {
 
   public async connect (): Promise<void> {
     if (this.connected) return
+    if (this.connectPromise) return this.connectPromise
 
     this.debug.log(`Connecting to QGA socket ${this.socketPath}`)
 
-    return new Promise((resolve, reject) => {
+    const promise = new Promise<void>((resolve, reject) => {
       let settled = false
       const timeout = setTimeout(() => {
         this.cleanup()
@@ -75,6 +77,12 @@ export class GuestAgentClient {
           reject(new Error(`QGA connection timeout after ${this.options.connectTimeout}ms`))
         }
       }, this.options.connectTimeout)
+
+      if (this.socket) {
+        this.socket.removeAllListeners()
+        this.socket.destroy()
+        this.socket = null
+      }
 
       const sock = net.createConnection(this.socketPath)
       this.socket = sock
@@ -103,7 +111,14 @@ export class GuestAgentClient {
 
       sock.on('data', (data: Buffer) => this.handleData(data))
       sock.on('close', () => this.handleDisconnect())
+    }).finally(() => {
+      if (this.connectPromise === promise) {
+        this.connectPromise = null
+      }
     })
+
+    this.connectPromise = promise
+    return promise
   }
 
   public async disconnect (): Promise<void> {
@@ -221,13 +236,10 @@ export class GuestAgentClient {
     options?: { timeout?: number, cwd?: string }
   ): Promise<{ stdout: string, stderr: string, exitCode: number }> {
     const { stdout, stderr, exitCode } = await this.guestExecInternal(command, args, options)
-    // Decode the base64 output through 'latin1' (a.k.a. 'binary'): it maps every
-    // byte 0x00-0xFF to a single code point losslessly, so binary output is NOT
-    // mangled the way 'utf-8' would mangle it (invalid sequences -> U+FFFD). Text
-    // callers that only care about ASCII/UTF-8 still get correct results; callers
-    // needing exact bytes should use guestExecRaw.
+    // Decode base64 text output as UTF-8 so multi-byte Unicode characters are
+    // preserved properly. Callers needing exact binary bytes should use guestExecRaw.
     const decode = (b64: string | null | undefined): string =>
-      b64 ? Buffer.from(b64, 'base64').toString('latin1') : ''
+      b64 ? Buffer.from(b64, 'base64').toString('utf-8') : ''
     return {
       stdout: decode(stdout),
       stderr: decode(stderr),
@@ -268,11 +280,13 @@ export class GuestAgentClient {
     const deadline = Date.now() + timeout
     const pollInterval = 200
 
+    let reaped = false
     try {
       while (Date.now() < deadline) {
         const status = await this.execute<GuestExecStatusResult>('guest-exec-status', { pid })
 
         if (status.exited) {
+          reaped = true
           return {
             stdout: status['out-data'],
             stderr: status['err-data'],
@@ -287,12 +301,14 @@ export class GuestAgentClient {
         `guest-exec timed out for command "${command}" (pid ${pid}) after ${timeout}ms`
       )
     } finally {
-      // Best-effort: drain the pid one last time so QGA can reap the entry.
-      // Swallow any error since we may already be throwing the timeout above.
-      try {
-        await this.execute<GuestExecStatusResult>('guest-exec-status', { pid })
-      } catch {
-        /* ignore */
+      if (!reaped) {
+        // Best-effort: drain the pid one last time so QGA can reap the entry.
+        // Swallow any error since we may already be throwing the timeout above.
+        try {
+          await this.execute<GuestExecStatusResult>('guest-exec-status', { pid })
+        } catch {
+          /* ignore */
+        }
       }
     }
   }

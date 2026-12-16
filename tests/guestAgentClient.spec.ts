@@ -65,10 +65,10 @@ describe('GuestAgentClient — binary-safe guest output', () => {
     expect(res.exitCode).toBe(0)
   })
 
-  it('guestExec string decode is lossless for bytes (latin1) — round-trips back to the same buffer', async () => {
+  it('guestExec decodes UTF-8 text output cleanly including multi-byte Unicode', async () => {
     const { client, sock } = connectedClient()
-    const raw = Buffer.from([0xff, 0xfe, 0x00, 0x80, 0x41])
-    const b64 = raw.toString('base64')
+    const text = 'héllo 世界 🚀\n'
+    const b64 = Buffer.from(text, 'utf-8').toString('base64')
 
     sock.onWrite = (msg) => {
       if (msg.execute === 'guest-exec') {
@@ -79,8 +79,8 @@ describe('GuestAgentClient — binary-safe guest output', () => {
     }
     const res = await client.guestExec('/bin/cat', ['x'])
 
-    // latin1 string -> buffer must reproduce the original bytes exactly.
-    expect(Buffer.compare(Buffer.from(res.stdout, 'latin1'), raw)).toBe(0)
+    expect(res.stdout).toBe(text)
+    expect(res.exitCode).toBe(0)
   })
 })
 

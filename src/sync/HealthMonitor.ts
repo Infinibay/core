@@ -575,8 +575,8 @@ export class HealthMonitor extends EventEmitter {
           continue
         }
 
-        if (vmRecord.status === 'running') {
-          // Legitimate running VM — skip
+        if (vmRecord.status === 'running' || vmRecord.status === 'suspended') {
+          // Legitimate live QEMU process (running or paused/suspended) — skip
           // But verify PID matches what the DB says
           const dbPid = vmRecord.MachineConfiguration?.qemuPid
           if (dbPid !== null && dbPid !== undefined && dbPid !== pid) {

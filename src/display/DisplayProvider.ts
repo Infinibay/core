@@ -195,10 +195,7 @@ export class InfiniGpuDisplayProvider implements DisplayProvider {
     if (backend === 'dbus') {
       const dbusParts = ['dbus', 'gl=on', `rendernode=${safeRenderNode}`]
       if (ctx.dbusAddr) {
-        if (/[,;\r\n\0\s]/.test(ctx.dbusAddr)) {
-          throw new Error(`Invalid dbusAddr: contains forbidden QEMU option separator or control characters`)
-        }
-        dbusParts.push(`addr=${ctx.dbusAddr}`)
+        dbusParts.push(`addr=${assertSafePath(ctx.dbusAddr, 'dbusAddr')}`)
       }
       displayArg = dbusParts.join(',')
     } else {
@@ -206,13 +203,14 @@ export class InfiniGpuDisplayProvider implements DisplayProvider {
     }
 
     const vncDisplay = Math.max(100, (ctx.port - 5900) + 100)
+    const vncBindAddr = assertSafeOptionValue(process.env.INFINIGPU_VNC_BIND_ADDR ?? '127.0.0.1', 'vncBindAddr')
 
     const args: string[] = [
       ...transportArgs,
       '-vga', 'none',
       '-device', gpuDeviceParts.join(','),
       '-display', displayArg,
-      '-vnc', `0.0.0.0:${vncDisplay}`
+      '-vnc', `${vncBindAddr}:${vncDisplay}`
     ]
 
     return {

@@ -79,6 +79,8 @@ export class QMPClient extends EventEmitter {
   private reconnectTimer: NodeJS.Timeout | null = null
   /** Set by disconnect(): suppresses any further (re)connect attempts. */
   private intentionallyClosed: boolean = false
+  /** In-flight connect promise to deduplicate concurrent connect() calls. */
+  private connectPromise: Promise<void> | null = null
 
   /**
    * Creates a new QMPClient instance
@@ -106,10 +108,13 @@ export class QMPClient extends EventEmitter {
       // A disconnect() was requested; never resurrect the client behind its back.
       throw new Error('QMP client has been disconnected')
     }
+    if (this.connectPromise) {
+      return this.connectPromise
+    }
 
     this.debug.log(`Connecting to ${this.socketPath}`)
 
-    return new Promise((resolve, reject) => {
+    const promise = new Promise<void>((resolve, reject) => {
       let settled = false
 
       // Named greeting handler so it can be removed on EVERY exit path (it is a
@@ -185,7 +190,14 @@ export class QMPClient extends EventEmitter {
 
       // Wait for greeting and perform handshake
       this.once('_greeting', onGreeting)
+    }).finally(() => {
+      if (this.connectPromise === promise) {
+        this.connectPromise = null
+      }
     })
+
+    this.connectPromise = promise
+    return promise
   }
 
   /**
@@ -663,20 +675,35 @@ export class QMPClient extends EventEmitter {
     this.debug.log('Performing handshake')
 
     return new Promise((resolve, reject) => {
+      let settled = false
       let timeoutHandle: NodeJS.Timeout | null = null
+      const sock = this.socket
 
-      // Define handshake handler in outer scope so timeout can access it
-      const handshakeHandler = (response: QMPResponse) => {
-        if (response.id !== '_handshake') {
-          return
-        }
-
-        // Clean up listener and timeout
+      const cleanupListeners = (): void => {
         this.off('_response', handshakeHandler)
+        sock?.off('close', onClose)
         if (timeoutHandle) {
           clearTimeout(timeoutHandle)
           timeoutHandle = null
         }
+      }
+
+      const fail = (err: Error): void => {
+        if (settled) return
+        settled = true
+        cleanupListeners()
+        this.cleanup()
+        reject(err)
+      }
+
+      // Define handshake handler in outer scope so timeout/close can access it
+      const handshakeHandler = (response: QMPResponse) => {
+        if (response.id !== '_handshake' || settled) {
+          return
+        }
+
+        settled = true
+        cleanupListeners()
 
         if (response.error) {
           this.cleanup()
@@ -687,12 +714,12 @@ export class QMPClient extends EventEmitter {
         }
       }
 
+      const onClose = (): void => {
+        fail(new Error('Socket closed during QMP handshake'))
+      }
+
       timeoutHandle = setTimeout(() => {
-        // Clean up listener and reset state on timeout
-        this.off('_response', handshakeHandler)
-        timeoutHandle = null
-        this.cleanup()
-        reject(new Error('Handshake timeout'))
+        fail(new Error('Handshake timeout'))
       }, this.options.connectTimeout)
 
       const message: QMPMessage = {
@@ -701,7 +728,13 @@ export class QMPClient extends EventEmitter {
       }
 
       this.on('_response', handshakeHandler)
-      this.sendCommand(message)
+      sock?.once('close', onClose)
+
+      try {
+        this.sendCommand(message)
+      } catch (err) {
+        fail(err instanceof Error ? err : new Error(String(err)))
+      }
     })
   }
 

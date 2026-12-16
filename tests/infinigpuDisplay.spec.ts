@@ -58,7 +58,7 @@ describe('InfiniGPU DisplayProvider & QemuCommandBuilder.addVirtioGpuGl', () => 
 
       const vncIdx = res.args.indexOf('-vnc')
       expect(vncIdx).toBeGreaterThan(-1)
-      expect(res.args[vncIdx + 1]).toBe('0.0.0.0:102')
+      expect(res.args[vncIdx + 1]).toBe('127.0.0.1:102')
     })
 
     it('emits venus=on,blob=on when enableVenus is true', () => {
@@ -74,7 +74,7 @@ describe('InfiniGPU DisplayProvider & QemuCommandBuilder.addVirtioGpuGl', () => 
 
       expect(res.effectiveProtocol).toBe('infinigpu')
       const deviceIdx = res.args.indexOf('-device')
-      expect(res.args[deviceIdx + 1]).toBe('virtio-vga-gl,venus=on,blob=on')
+      expect(res.args[deviceIdx + 1]).toBe('virtio-vga-gl,venus=on,blob=on,hostmem=2048M')
     })
 
     it('supports dbus display backend when requested', () => {

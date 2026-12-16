@@ -649,7 +649,7 @@ describe('Infinization facade — attachToRunningVM', () => {
 
     await inf.attachToRunningVM('vm-1', '/sock')
 
-    expect(MockedQMPClient).toHaveBeenCalledWith('/sock')
+    expect(MockedQMPClient).toHaveBeenCalledWith('/sock', { reconnect: true, maxReconnectAttempts: 3 })
     expect(qmpInstance.connect).toHaveBeenCalledTimes(1)
     expect(fakes.eventHandlerInstance.attachToVM).toHaveBeenCalledWith('vm-1', expect.anything())
     expect(inf.getActiveVMs()).toContain('vm-1')

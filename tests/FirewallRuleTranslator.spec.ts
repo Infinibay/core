@@ -23,9 +23,9 @@ function rule (over: Partial<FirewallRuleInput>): FirewallRuleInput {
 describe('FirewallRuleTranslator.translateToTokens', () => {
   it('maps IN to oifname and OUT to iifname (bridge-family direction)', () => {
     expect(FirewallRuleTranslator.translateToTokens(rule({ direction: 'IN', protocol: 'all', name: 'x' }), TAP))
-      .toEqual(['oifname', TAP, 'accept', 'comment', '"x"'])
+      .toEqual(['oifname', `"${TAP}"`, 'accept', 'comment', '"x"'])
     expect(FirewallRuleTranslator.translateToTokens(rule({ direction: 'OUT', protocol: 'all', name: 'x' }), TAP))
-      .toEqual(['iifname', TAP, 'accept', 'comment', '"x"'])
+      .toEqual(['iifname', `"${TAP}"`, 'accept', 'comment', '"x"'])
   })
 
   it('emits protocol + single dport + action + comment for a tcp rule', () => {
@@ -33,7 +33,7 @@ describe('FirewallRuleTranslator.translateToTokens', () => {
       rule({ direction: 'IN', protocol: 'tcp', dstPortStart: 443, dstPortEnd: 443, action: 'ACCEPT', name: 'HTTPS' }),
       TAP
     )
-    expect(tokens).toEqual(['oifname', TAP, 'ip', 'protocol', 'tcp', 'tcp', 'dport', '443', 'accept', 'comment', '"HTTPS"'])
+    expect(tokens).toEqual(['oifname', `"${TAP}"`, 'ip', 'protocol', 'tcp', 'tcp', 'dport', '443', 'accept', 'comment', '"HTTPS"'])
   })
 
   it('emits a port RANGE when start != end', () => {

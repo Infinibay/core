@@ -461,8 +461,10 @@ describe('VMLifecycle', () => {
 
       expect(mockQmpClient.powerdown).toHaveBeenCalled()
       expect((lifecycle as any).forceKillProcess).not.toHaveBeenCalled()
-      // stop() demotes to 'off' but guards against clobbering a terminal 'error'.
-      expect(mockPrisma.updateMachineStatus).toHaveBeenCalledWith(testVmId, 'off', { onlyIfNotIn: ['error'] })
+      // stop() demotes to 'off' but guards against clobbering terminal/in-progress states.
+      expect(mockPrisma.updateMachineStatus).toHaveBeenCalledWith(testVmId, 'off', {
+        onlyIfNotIn: ['error', 'moving', 'deleting', 'rebuilding', 'backing_up', 'restoring', 'snapshotting', 'capturing']
+      })
       // TAP detached from bridge (persistent) — NOT destroyed.
       expect(tapManager.detachFromBridge).toHaveBeenCalledWith(testTapDevice)
       expect(tapManager.destroy).not.toHaveBeenCalled()

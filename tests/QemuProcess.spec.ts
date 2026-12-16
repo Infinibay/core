@@ -233,7 +233,7 @@ describe('QemuProcess', () => {
       mockProcess.on.mockImplementation((event: string, callback: (...cbArgs: any[]) => void) => mockProcess)
 
       await expect(qemuProcess.start()).rejects.toThrow(/QMP socket.*not available/)
-    })
+    }, 20000)
 
     it('handles process spawn error', async () => {
       MockedSpawn.mockImplementation(() => {

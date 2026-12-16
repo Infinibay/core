@@ -472,6 +472,14 @@ export class VmConfigValidator {
    * @returns Path to the VM-specific vars file, or null if setup failed
    */
   setupUefiVars (vmId: string, firmwarePath: string): string | null {
+    if (!isSafeVmIdentifier(vmId)) {
+      throw new LifecycleError(
+        LifecycleErrorCode.INVALID_CONFIG,
+        `Invalid VM identifier for UEFI vars path: '${vmId}'`,
+        vmId
+      )
+    }
+
     try {
       // Determine the OVMF_VARS template path based on the OVMF_CODE path
       // E.g., /usr/share/OVMF/OVMF_CODE_4M.fd -> /usr/share/OVMF/OVMF_VARS_4M.fd
@@ -507,20 +515,27 @@ export class VmConfigValidator {
         return null
       }
 
-      // Create the per-VM vars file path
+      // Create the per-VM vars file path confined strictly inside diskDir
       const varsFilename = `uefi-vars-${vmId}.fd`
-      const varsPath = path.join(this.diskDir, varsFilename)
+      const varsPath = assertConfinedPath(
+        this.diskDir,
+        path.join(this.diskDir, varsFilename),
+        'UEFI vars path'
+      )
 
       // Copy template if vars file doesn't exist
       if (!fs.existsSync(varsPath)) {
         this.debug.log('info', `Creating UEFI vars file from template: ${templatePath}`)
         fs.copyFileSync(templatePath, varsPath)
-        // Ensure the vars file is writable
-        fs.chmodSync(varsPath, 0o644)
+        // Restrict permissions to owner read/write only (avoid world-readable NVRAM)
+        fs.chmodSync(varsPath, 0o600)
       }
 
       return varsPath
     } catch (error) {
+      if (error instanceof LifecycleError) {
+        throw error
+      }
       this.debug.log('warn', `Failed to setup UEFI vars file: ${error}. UEFI settings will not persist.`)
       return null
     }

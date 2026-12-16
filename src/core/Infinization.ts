@@ -57,6 +57,7 @@ import { NftablesService } from '../network/NftablesService'
 import { OverlayManager } from '../network/OverlayManager'
 import { CgroupsManager } from '../system/CgroupsManager'
 import { Debugger } from '../utils/debug'
+import { redactSecrets } from '../utils/qemuArgSafety'
 import type { OverlayPeer, OverlaySegmentSpec } from '../types/overlay.types'
 import {
   InfinizationConfig,
@@ -201,6 +202,9 @@ export class Infinization {
         onCrashDetected: async (vmId: string) => {
           this.debug.log(`Crash detected for VM: ${vmId}`)
           this.activeVMs.delete(vmId)
+          await this.eventHandler.detachFromVM(vmId, true).catch((err) => {
+            this.debug.log('warn', `Failed to detach EventHandler on crash for VM ${vmId}: ${err instanceof Error ? err.message : String(err)}`)
+          })
           // Emit crash event to backend
           if (this.eventManager?.emitCRUD) {
             this.eventManager.emitCRUD('machines', 'crash', vmId)
@@ -619,7 +623,10 @@ export class Infinization {
 
     this.debug.log(`Attaching to running VM ${vmId} via ${qmpSocketPath}`)
 
-    const qmpClient = new QMPClient(qmpSocketPath)
+    const qmpClient = new QMPClient(qmpSocketPath, {
+      reconnect: true,
+      maxReconnectAttempts: 3
+    })
     try {
       await qmpClient.connect()
 
@@ -696,7 +703,7 @@ export class Infinization {
     options?: { timeout?: number, cwd?: string }
   ): Promise<{ stdout: string, stderr: string, exitCode: number }> {
     this.ensureInitialized()
-    this.debug.log(`Guest-exec on VM ${vmId}: ${command} ${(args ?? []).join(' ')}`)
+    this.debug.log(redactSecrets(`Guest-exec on VM ${vmId}: ${command} ${(args ?? []).join(' ')}`))
 
     const client = new GuestAgentClient(guestAgentSocketPath)
     try {

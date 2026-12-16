@@ -19,6 +19,7 @@ import { join, dirname, resolve as resolvePath, basename, sep } from 'path'
 
 import { QemuImgService } from '../storage/QemuImgService'
 import { SnapshotManager } from '../storage/SnapshotManager'
+import { StorageError, StorageErrorCode } from '../types/storage.types'
 import { CommandExecutor } from '../utils/commandExecutor'
 import { KeyedMutex } from '../utils/KeyedMutex'
 import { Debugger } from '../utils/debug'
@@ -249,7 +250,7 @@ export class BackupService extends EventEmitter {
     const startTime = Date.now()
     const compression = config.compression ?? DEFAULT_BACKUP_COMPRESSION
     const baseDestDir = (config.destinationDir && config.destinationDir.trim().length > 0)
-      ? config.destinationDir
+      ? this.assertConfinedPath(this.backupRootDir, resolvePath(config.destinationDir), 'backup destinationDir')
       : this.assertConfinedPath(this.backupRootDir, join(this.backupRootDir, config.vmId), 'VM backup directory')
     const destDir = this.assertConfinedPath(baseDestDir, join(baseDestDir, backupId), 'backup destination')
 
@@ -555,7 +556,7 @@ export class BackupService extends EventEmitter {
 
     // For snapshot backups, also delete the internal snapshot
     try {
-      const metadata = await this.getBackupMetadata(backupId)
+      const metadata = await this.getBackupMetadata(backupId, vmId)
       if (metadata.type === BackupType.SNAPSHOT) {
         for (const disk of metadata.disks) {
           // SF-1: `qemu-img snapshot -d` mutates the live qcow2. A retention
@@ -569,8 +570,17 @@ export class BackupService extends EventEmitter {
           })
         }
       }
-    } catch {
-      // Best-effort snapshot cleanup — don't block the delete
+    } catch (error) {
+      if (error instanceof StorageError &&
+          (error.code === StorageErrorCode.IMAGE_IN_USE || error.code === StorageErrorCode.PERMISSION_DENIED)) {
+        throw new BackupError(
+          BackupErrorCode.OPERATION_FAILED,
+          `Failed to delete snapshot for backup ${backupId}: ${error.message}`,
+          { backupId, vmId }
+        )
+      }
+      // Best-effort snapshot cleanup — log warning and don't block the delete
+      this.debug.log('warn', `Best-effort snapshot cleanup failed for backup ${backupId}: ${error instanceof Error ? error.message : String(error)}`)
     }
 
     // Remove backup directory from disk

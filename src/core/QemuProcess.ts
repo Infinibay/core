@@ -1,4 +1,5 @@
 import { ChildProcess, spawn } from 'child_process'
+import * as fs from 'fs'
 import { promises as fsPromises } from 'fs'
 import { Debugger } from '../utils/debug'
 import {
@@ -157,8 +158,15 @@ export class QemuProcess {
     // PID it holds is dead — never unlink a pidfile whose PID is still a live process
     // (that would mask a still-running VM and let QEMU's own -pidfile write race a live
     // owner). Done here (outside the Promise executor) so it can be awaited.
+    let pidfileHasLiveProcess = false
     if (pidfilePath) {
-      await this.removeStalePidFile(pidfilePath)
+      pidfileHasLiveProcess = !(await this.removeStalePidFile(pidfilePath))
+    }
+
+    // Remove stale QMP socket before spawning QEMU if it already exists and is a
+    // Unix socket (skip if the pidfile still belongs to a live process).
+    if (this.qmpSocketPath && !pidfileHasLiveProcess) {
+      this.removeStaleQmpSocket(this.qmpSocketPath)
     }
 
     // Log command in a readable format. L165: argv may carry a display password
@@ -332,13 +340,14 @@ export class QemuProcess {
         resolve()
       }
 
-      const handleStartupError = (error: Error) => {
+      const handleStartupError = async (error: Error): Promise<void> => {
         if (startCompleted) return
         startCompleted = true
         // Never leak the child (or daemonized QEMU) we spawned if startup failed.
+        // Await daemon cleanup before rejecting so retries/deletes never race a dying QEMU.
         this.killSpawnedChild()
         if (isDaemonized && pidfilePath) {
-          this.killDaemonizedOnStartupFailure(pidfilePath).catch(() => { /* best effort */ })
+          await this.killDaemonizedOnStartupFailure(pidfilePath).catch(() => { /* best effort */ })
         }
         reject(error)
       }
@@ -694,13 +703,13 @@ export class QemuProcess {
    * pidfile whose PID is still a LIVE process is left intact and logged loudly — that
    * indicates a still-running VM and we must not clobber its pidfile.
    */
-  private async removeStalePidFile (pidfilePath: string): Promise<void> {
+  private async removeStalePidFile (pidfilePath: string): Promise<boolean> {
     let content: string
     try {
       content = await fsPromises.readFile(pidfilePath, 'utf-8')
     } catch {
       // No pidfile (the normal case) — nothing to clean up.
-      return
+      return true
     }
 
     const existingPid = parseInt(content.trim(), 10)
@@ -708,7 +717,7 @@ export class QemuProcess {
       // A live process still owns this PID. Refuse to remove — do NOT mask a possibly
       // still-running VM. The startup wait/identity checks will surface the conflict.
       this.debug.log('warn', `VM ${this.vmId}: pidfile ${pidfilePath} holds live PID ${existingPid}; not removing it before spawn`)
-      return
+      return false
     }
 
     try {
@@ -716,6 +725,29 @@ export class QemuProcess {
       this.debug.log(`Removed stale PID file ${pidfilePath} (held dead/invalid PID)`)
     } catch (error) {
       this.debug.log('warn', `Failed to remove stale PID file ${pidfilePath}: ${(error as Error).message}`)
+    }
+    return true
+  }
+
+  /**
+   * Best-effort removal of a stale QMP Unix socket before spawning QEMU.
+   * Uses lstatSync to ensure only an actual socket file (never a regular file,
+   * directory, or symlink) is unlinked.
+   */
+  private removeStaleQmpSocket (socketPath: string): void {
+    try {
+      const stats = fs.lstatSync(socketPath)
+      if (!stats.isSocket()) {
+        this.debug.log('warn', `VM ${this.vmId}: path ${socketPath} exists before spawn but is not a socket; not removing`)
+        return
+      }
+      fs.unlinkSync(socketPath)
+      this.debug.log(`Removed stale QMP socket ${socketPath} before spawn`)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return
+      }
+      this.debug.log('warn', `Failed to remove stale QMP socket ${socketPath}: ${(error as Error).message}`)
     }
   }
 

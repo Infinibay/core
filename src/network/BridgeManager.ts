@@ -84,9 +84,11 @@ export class BridgeManager {
       throw new Error(message)
     }
 
+    let bridgeAdded = false
     try {
       // Create the bridge
       await this.executor.execute('ip', ['link', 'add', 'name', bridgeName, 'type', 'bridge'])
+      bridgeAdded = true
       this.debug.log(`Bridge ${bridgeName} created`)
 
       // Bring the bridge up
@@ -96,6 +98,14 @@ export class BridgeManager {
       // Disable checksum offloading to fix DHCP issues
       await this.disableChecksumOffloading(bridgeName)
     } catch (error) {
+      if (bridgeAdded) {
+        try {
+          await this.executor.execute('ip', ['link', 'delete', bridgeName])
+          this.debug.log(`Rolled back partially created bridge ${bridgeName}`)
+        } catch (rollbackError) {
+          this.debug.log('warn', `Failed to roll back bridge ${bridgeName}: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`)
+        }
+      }
       const message = `Failed to create bridge ${bridgeName}: ${error instanceof Error ? error.message : String(error)}`
       this.debug.log('error', message)
       throw new Error(message)

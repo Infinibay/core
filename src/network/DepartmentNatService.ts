@@ -139,6 +139,7 @@ export class DepartmentNatService {
    * @param bridgeName - The bridge name for this department
    */
   async removeMasquerade (bridgeName: string): Promise<void> {
+    this.assertValidBridgeName(bridgeName)
     this.debug.log(`Removing masquerade for bridge ${bridgeName}`)
 
     await this.ensureInitialized()
@@ -191,6 +192,7 @@ export class DepartmentNatService {
    * @returns true if a masquerade rule exists for this bridge
    */
   async hasMasquerade (bridgeName: string): Promise<boolean> {
+    this.assertValidBridgeName(bridgeName)
     try {
       const output = await this.exec([
         'list', 'chain', NAT_TABLE_FAMILY, NAT_TABLE_NAME, NAT_CHAIN_NAME

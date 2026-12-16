@@ -352,10 +352,10 @@ export class UnattendedInstaller {
 
     if (!this.config.password || this.config.password.length === 0) {
       errors.push('Password is required')
-    } else if (/[<>&"\r\n\x00]/.test(this.config.password)) {
-      // Reject XML-significant / control characters that could break out of the
-      // answer-file field (the manager does not escape them).
-      errors.push('Password contains characters that are unsafe for the answer file (<, >, &, ", newlines)')
+    } else if (/[<>&"'`$\r\n\x00\\]/.test(this.config.password)) {
+      // Reject XML/shell/YAML/kickstart breakout and control characters that
+      // could break out of the answer-file field (managers do not escape them).
+      errors.push('Password contains characters that are unsafe for the answer file (<, >, &, ", \', `, $, \\, newlines)')
     }
 
     if (this.config.hostname && !/^[A-Za-z0-9-]{1,63}$/.test(this.config.hostname)) {

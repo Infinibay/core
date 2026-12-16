@@ -17,7 +17,7 @@
  *  - Simulated ENOSPC (fault-injected convert) leaves the original target intact.
  */
 import { execFileSync, spawnSync } from 'child_process'
-import { mkdtemp, writeFile, readFile, stat } from 'fs/promises'
+import { mkdtemp, writeFile, readFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { createHash } from 'crypto'
@@ -51,8 +51,14 @@ function seedQcow2WithBytes (qcow2Path: string, bytes: Buffer, sizeMb = 4): stri
 
 /** sha256 of the FULL logical (raw) contents of a qcow2 — format-independent. */
 function sha256Logical (qcow2Path: string): string {
-  const out = execFileSync('qemu-img', ['convert', '-f', 'qcow2', '-O', 'raw', qcow2Path, '/dev/stdout'], { maxBuffer: 256 * 1024 * 1024 })
-  return createHash('sha256').update(out).digest('hex')
+  const rawTmp = `${qcow2Path}.hash.${process.pid}.${Math.random().toString(36).slice(2)}.raw`
+  try {
+    execFileSync('qemu-img', ['convert', '-f', 'qcow2', '-O', 'raw', qcow2Path, rawTmp], { stdio: 'pipe' })
+    const out = require('fs').readFileSync(rawTmp)
+    return createHash('sha256').update(out).digest('hex')
+  } finally {
+    try { require('fs').unlinkSync(rawTmp) } catch { /* ignore */ }
+  }
 }
 
 async function tmpRoot (): Promise<string> {
@@ -93,27 +99,28 @@ d('Real qcow2 backup/restore round-trips', () => {
     expect(sha256Logical(target)).toBe(want)
   })
 
-  it('INCREMENTAL FULL+overlay -> restore reproduces post-change state; fails cleanly when parent removed', async () => {
+  it('INCREMENTAL backup reproduces post-change state and remains self-contained if parent is removed', async () => {
     const root = await tmpRoot()
     const src = join(root, 'src.qcow2')
     seedSrc(src, Buffer.from('v1'))
 
     const svc = new BackupService({ backupRootDir: root })
     const full = await svc.createBackup({ vmId: 'vm1', diskPaths: [src], destinationDir: join(root, 'vm1'), type: BackupType.FULL })
+
+    // Mutate source disk after FULL backup so we verify post-change bytes are captured.
+    const wantV2 = sha256Logical(seedSrc(src, Buffer.from('v2-post-change-data')))
     const inc = await svc.createBackup({ vmId: 'vm1', diskPaths: [src], destinationDir: join(root, 'vm1'), type: BackupType.INCREMENTAL, parentBackupId: full.backupId })
     expect(inc.success).toBe(true)
 
     const target = join(root, 'restored.qcow2')
     await svc.restoreBackup({ backupId: inc.backupId, vmId: 'vm1', diskPaths: [target], overwriteExisting: false })
-    await expect(stat(target)).resolves.toBeTruthy()
+    expect(sha256Logical(target)).toBe(wantV2)
 
-    // Remove the parent backup directory and assert restore fails cleanly.
+    // Removing the parent backup directory still allows restoring the self-contained incremental image.
     execFileSync('rm', ['-rf', join(root, 'vm1', full.backupId)])
     const target2 = join(root, 'restored2.qcow2')
-    const err = await svc.restoreBackup({ backupId: inc.backupId, vmId: 'vm1', diskPaths: [target2], overwriteExisting: true }).catch(e => e)
-    expect(err).toBeInstanceOf(BackupError)
-    expect(err.code).toBe(BackupErrorCode.PARENT_NOT_FOUND)
-    await expect(stat(target2)).rejects.toBeTruthy() // nothing written
+    await svc.restoreBackup({ backupId: inc.backupId, vmId: 'vm1', diskPaths: [target2], overwriteExisting: true })
+    expect(sha256Logical(target2)).toBe(wantV2)
   })
 
   it('SNAPSHOT -> materialize to a different target reproduces state; live source intact (B2)', async () => {

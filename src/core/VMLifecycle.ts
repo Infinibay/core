@@ -108,6 +108,8 @@ interface CleanupResources {
   /** Which operation owns this cleanup. 'start' must be NON-destructive: a soft
    *  start failure must not de-provision an otherwise-healthy persistent VM. */
   origin?: 'create' | 'start'
+  /** True only after start() acquires the optimistic DB 'starting' lock. */
+  lockAcquired?: boolean
   /** True when start() reused a persistent TAP (do NOT destroy it on failure). */
   tapWasReused?: boolean
   diskPaths?: string[]
@@ -252,6 +254,23 @@ export class VMLifecycle {
     // Generate paths using internalName (not vmId) for filesystem resources
     const paths = this.validator.generatePaths(config.internalName, config.disks.length)
 
+    // Confine caller-supplied socket paths to qmpSocketDir BEFORE storing in
+    // resources or passing to QEMU (prevents arbitrary file deletion on cleanup).
+    const validatedGuestAgentSocketPath = config.guestAgentSocketPath
+      ? this.validator.assertConfinedPath(
+        this.qmpSocketDir,
+        config.guestAgentSocketPath,
+        'guest agent socket path'
+      )
+      : undefined
+    const validatedInfiniServiceSocketPath = config.infiniServiceSocketPath
+      ? this.validator.assertConfinedPath(
+        this.qmpSocketDir,
+        config.infiniServiceSocketPath,
+        'InfiniService socket path'
+      )
+      : undefined
+
     // Track resources for cleanup on failure
     const resources: CleanupResources = {
       vmId,
@@ -260,8 +279,8 @@ export class VMLifecycle {
       diskPaths: paths.diskPaths,
       qmpSocketPath: paths.qmpSocketPath,
       pidFilePath: paths.pidFilePath,
-      guestAgentSocketPath: config.guestAgentSocketPath,
-      infiniServiceSocketPath: config.infiniServiceSocketPath
+      guestAgentSocketPath: validatedGuestAgentSocketPath,
+      infiniServiceSocketPath: validatedInfiniServiceSocketPath
     }
 
     try {
@@ -645,8 +664,8 @@ export class VMLifecycle {
           : null,
         // Store advanced device configuration
         tpmSocketPath: config.tpmSocketPath ?? null,
-        guestAgentSocketPath: config.guestAgentSocketPath ?? null,
-        infiniServiceSocketPath: config.infiniServiceSocketPath ?? null,
+        guestAgentSocketPath: validatedGuestAgentSocketPath ?? null,
+        infiniServiceSocketPath: validatedInfiniServiceSocketPath ?? null,
         virtioDriversIso: config.virtioDriversIso ?? null,
         enableAudio: config.enableAudio ?? false,
         enableUsbTablet: config.enableUsbTablet ?? config.os.toLowerCase().includes('windows')
@@ -748,7 +767,9 @@ export class VMLifecycle {
 
     // Track resources for cleanup on failure. origin='start' makes cleanup
     // NON-destructive (preserve the persistent TAP + config, reset to 'off').
-    const resources: CleanupResources = { vmId, origin: 'start' }
+    // Do NOT set vmId or lockAcquired until the optimistic DB transition to
+    // 'starting' succeeds, so a raced/refused start never clobbers a live VM.
+    const resources: CleanupResources = { origin: 'start', lockAcquired: false }
 
     try {
       // 1. Fetch VM configuration from database (initial check)
@@ -844,6 +865,8 @@ export class VMLifecycle {
           transitionBase.version
         )
         vmConfig = transitionResult.vmConfig
+        resources.vmId = vmId
+        resources.lockAcquired = true
         this.debug.log(`VM ${vmId} status transitioned '${transitionBase.status}' -> 'starting' (version: ${transitionResult.newVersion})`)
       } catch (error) {
         // The transition is authoritative: a row that is no longer in the
@@ -892,6 +915,14 @@ export class VMLifecycle {
           { cpuCores: vmConfig.cpuCores, ramGB: vmConfig.ramGB, internalName: vmConfig.internalName }
         )
       }
+      if (!this.validator.isSafeVmIdentifier(vmConfig.internalName)) {
+        throw new LifecycleError(
+          LifecycleErrorCode.INVALID_CONFIG,
+          `VM ${vmId} has invalid internalName: '${vmConfig.internalName}'`,
+          vmId,
+          { internalName: vmConfig.internalName }
+        )
+      }
       // Record internalName so start()'s failure cleanup can identity-verify the
       // pidfile PID before signalling it.
       resources.internalName = vmConfig.internalName
@@ -919,8 +950,16 @@ export class VMLifecycle {
         }
       }
 
-      const qmpSocketPath = path.join(this.qmpSocketDir, `${vmConfig.internalName}.sock`)
-      const pidFilePath = path.join(this.pidfileDir, `${vmConfig.internalName}.pid`)
+      const qmpSocketPath = this.validator.assertConfinedPath(
+        this.qmpSocketDir,
+        path.join(this.qmpSocketDir, `${vmConfig.internalName}.sock`),
+        'QMP socket path'
+      )
+      const pidFilePath = this.validator.assertConfinedPath(
+        this.pidfileDir,
+        path.join(this.pidfileDir, `${vmConfig.internalName}.pid`),
+        'PID file path'
+      )
 
       // 5a. Orphan PID-file guard FIRST — BEFORE touching the QMP socket. If a live
       // QEMU still owns this VM's pidfile we refuse to start WITHOUT deleting its QMP
@@ -992,17 +1031,33 @@ export class VMLifecycle {
       resources.diskPaths = diskPaths
       resources.qmpSocketPath = qmpSocketPath
       resources.pidFilePath = pidFilePath
-      resources.guestAgentSocketPath = vmConfig.configuration?.guestAgentSocketPath ?? undefined
+      resources.guestAgentSocketPath = vmConfig.configuration?.guestAgentSocketPath
+        ? this.validator.assertConfinedPath(
+          this.qmpSocketDir,
+          vmConfig.configuration.guestAgentSocketPath,
+          'guest agent socket path'
+        )
+        : undefined
 
       // 5c. Ensure InfiniService socket path exists (generate if not in database)
       // This handles VMs created before the InfiniService socket feature was added,
       // or VMs where the socket path was cleared by the migration script.
       let infiniServiceSocketPath = vmConfig.configuration?.infiniServiceSocketPath
       if (!infiniServiceSocketPath) {
-        infiniServiceSocketPath = path.join(this.qmpSocketDir, `${vmId}.socket`)
+        infiniServiceSocketPath = this.validator.assertConfinedPath(
+          this.qmpSocketDir,
+          path.join(this.qmpSocketDir, `${vmId}.socket`),
+          'InfiniService socket path'
+        )
         this.debug.log('info', `Generated InfiniService socket path for VM ${vmId}: ${infiniServiceSocketPath}`)
         // Persist the generated path so future restarts use the same path
         await this.prisma.updateMachineConfiguration(vmId, { infiniServiceSocketPath })
+      } else {
+        infiniServiceSocketPath = this.validator.assertConfinedPath(
+          this.qmpSocketDir,
+          infiniServiceSocketPath,
+          'InfiniService socket path'
+        )
       }
       resources.infiniServiceSocketPath = infiniServiceSocketPath
 
@@ -2282,17 +2337,17 @@ export class VMLifecycle {
   }
 
   /**
-   * Ensures required directories exist
+   * Ensures required directories exist with restrictive permissions.
    */
   private async ensureDirectories (): Promise<void> {
-    const dirs = [
-      this.diskDir,
-      this.qmpSocketDir,
-      this.pidfileDir
+    const dirConfigs: Array<{ dir: string; mode: number }> = [
+      { dir: this.diskDir, mode: 0o750 },
+      { dir: this.qmpSocketDir, mode: 0o700 },
+      { dir: this.pidfileDir, mode: 0o700 }
     ]
-    for (const dir of dirs) {
+    for (const { dir, mode } of dirConfigs) {
       if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true })
+        fs.mkdirSync(dir, { recursive: true, mode })
         this.debug.log(`Created directory: ${dir}`)
       }
     }
@@ -2993,18 +3048,29 @@ export class VMLifecycle {
     this.debug.log('Waiting 200ms for interface state change')
     await sleep(200)
 
-    // Step 6: Remove firewall chain BEFORE destroying TAP device
-    // This is critical: nftables rules reference the TAP device name.
-    // If we delete the TAP first, nftables may have stale references that
-    // cause "Device or resource busy" errors on the chain deletion.
-    // By removing the chain first, we ensure no firewall rules reference the TAP.
+    // Step 6: Remove/detach firewall rules BEFORE destroying TAP device.
+    // For a START failure, NEVER destroy the persistent VM firewall chain — only
+    // detach jump rules (and only when we actually acquired the start lock), so a
+    // failed/raced start can never strip a live VM's firewall.
     if (resources.vmId) {
-      try {
-        this.debug.log(`Removing firewall chain for VM: ${resources.vmId}`)
-        await this.nftables.removeVMChain(resources.vmId)
-        this.debug.log(`Firewall chain removed for VM: ${resources.vmId}`)
-      } catch (error) {
-        this.debug.log('warn', `Failed to remove firewall chain: ${error instanceof Error ? error.message : String(error)}`)
+      if (resources.origin === 'start') {
+        if (resources.lockAcquired) {
+          try {
+            this.debug.log(`Detaching firewall jump rules for VM: ${resources.vmId}`)
+            await this.nftables.detachJumpRules(resources.vmId)
+            this.debug.log(`Firewall jump rules detached for VM: ${resources.vmId}`)
+          } catch (error) {
+            this.debug.log('warn', `Failed to detach firewall jump rules: ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+      } else {
+        try {
+          this.debug.log(`Removing firewall chain for VM: ${resources.vmId}`)
+          await this.nftables.removeVMChain(resources.vmId)
+          this.debug.log(`Firewall chain removed for VM: ${resources.vmId}`)
+        } catch (error) {
+          this.debug.log('warn', `Failed to remove firewall chain: ${error instanceof Error ? error.message : String(error)}`)
+        }
       }
     }
 
@@ -3028,82 +3094,80 @@ export class VMLifecycle {
     }
 
     // Step 9: Clear DB configuration.
-    // For a START failure, prefer a RECOVERABLE outcome: keep the persistent
-    // config (tapDeviceName etc.) by clearing only volatile runtime fields, and
-    // reset the row to 'off' (re-startable) instead of 'error' (a soft/transient
-    // start failure must not strand an otherwise-healthy VM). For a CREATE
+    // For a START failure, only reset to 'off' / clear volatile config when this
+    // start() actually acquired the optimistic DB 'starting' lock — otherwise a
+    // refused/raced start would clobber a running VM's DB state. For a CREATE
     // failure the row was never a valid VM, so wipe it and mark 'error'.
     if (resources.vmId) {
       try {
         if (resources.origin === 'start') {
-          this.debug.log(`Resetting VM ${resources.vmId} to recoverable 'off' after start failure (config preserved)`)
-          await this.prisma.clearVolatileMachineConfiguration(resources.vmId)
-          await this.prisma.updateMachineStatus(resources.vmId, 'off')
+          if (resources.lockAcquired) {
+            this.debug.log(`Resetting VM ${resources.vmId} to recoverable 'off' after start failure (config preserved)`)
+            await this.prisma.clearVolatileMachineConfiguration(resources.vmId)
+            await this.prisma.updateMachineStatus(resources.vmId, 'off')
+            this.debug.log(`DB configuration finalized for VM: ${resources.vmId}`)
+          }
         } else {
           this.debug.log(`Clearing DB configuration for VM: ${resources.vmId}`)
           await this.prisma.clearMachineConfiguration(resources.vmId)
           await this.prisma.updateMachineStatus(resources.vmId, 'error')
+          this.debug.log(`DB configuration finalized for VM: ${resources.vmId}`)
         }
-        this.debug.log(`DB configuration finalized for VM: ${resources.vmId}`)
       } catch (error) {
         this.debug.log('warn', `Failed to finalize DB configuration: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
 
-    // Step 10: Remove socket files
-    if (resources.qmpSocketPath && fs.existsSync(resources.qmpSocketPath)) {
-      try {
-        fs.unlinkSync(resources.qmpSocketPath)
-        this.debug.log(`Removed QMP socket: ${resources.qmpSocketPath}`)
-      } catch (error) {
-        this.debug.log('warn', `Failed to remove QMP socket: ${error instanceof Error ? error.message : String(error)}`)
-      }
+    // Step 10: Remove socket files and temporary files safely (only unlink sockets or regular files, never directories/symlinks)
+    if (resources.qmpSocketPath) {
+      this.safeUnlinkSocketOrFile(resources.qmpSocketPath, 'QMP socket')
     }
 
     // Remove guest agent socket
-    if (resources.guestAgentSocketPath && fs.existsSync(resources.guestAgentSocketPath)) {
-      try {
-        fs.unlinkSync(resources.guestAgentSocketPath)
-        this.debug.log(`Removed guest agent socket: ${resources.guestAgentSocketPath}`)
-      } catch (error) {
-        this.debug.log('warn', `Failed to remove guest agent socket: ${error instanceof Error ? error.message : String(error)}`)
-      }
+    if (resources.guestAgentSocketPath) {
+      this.safeUnlinkSocketOrFile(resources.guestAgentSocketPath, 'guest agent socket')
     }
 
     // Remove infini service socket
-    if (resources.infiniServiceSocketPath && fs.existsSync(resources.infiniServiceSocketPath)) {
-      try {
-        fs.unlinkSync(resources.infiniServiceSocketPath)
-        this.debug.log(`Removed infini service socket: ${resources.infiniServiceSocketPath}`)
-      } catch (error) {
-        this.debug.log('warn', `Failed to remove infini service socket: ${error instanceof Error ? error.message : String(error)}`)
-      }
+    if (resources.infiniServiceSocketPath) {
+      this.safeUnlinkSocketOrFile(resources.infiniServiceSocketPath, 'infini service socket')
     }
 
     // Remove PID file
-    if (resources.pidFilePath && fs.existsSync(resources.pidFilePath)) {
-      try {
-        fs.unlinkSync(resources.pidFilePath)
-        this.debug.log(`Removed PID file: ${resources.pidFilePath}`)
-      } catch (error) {
-        this.debug.log('warn', `Failed to remove PID file: ${error instanceof Error ? error.message : String(error)}`)
-      }
+    if (resources.pidFilePath) {
+      this.safeUnlinkSocketOrFile(resources.pidFilePath, 'PID file')
     }
 
     // Remove installation ISO (temporary file)
-    if (resources.installationIsoPath && fs.existsSync(resources.installationIsoPath)) {
-      try {
-        fs.unlinkSync(resources.installationIsoPath)
-        this.debug.log(`Cleaned up installation ISO: ${resources.installationIsoPath}`)
-      } catch (error) {
-        this.debug.log('warn', `Failed to remove installation ISO: ${error instanceof Error ? error.message : String(error)}`)
-      }
+    if (resources.installationIsoPath) {
+      this.safeUnlinkSocketOrFile(resources.installationIsoPath, 'installation ISO')
     }
 
     // Note: We don't delete the disk image on failure as it might contain user data
     // The disk cleanup is left to explicit user action
 
     this.debug.log('Cleanup completed')
+  }
+
+  /**
+   * Unlinks a path only if lstatSync confirms it is a Unix socket or regular file
+   * (never a directory or symlink).
+   */
+  private safeUnlinkSocketOrFile (targetPath: string, label: string): void {
+    try {
+      const stats = fs.lstatSync(targetPath)
+      if (!stats.isSocket() && !stats.isFile()) {
+        this.debug.log('warn', `Refusing to unlink ${label} '${targetPath}': not a socket or regular file`)
+        return
+      }
+      fs.unlinkSync(targetPath)
+      this.debug.log(`Removed ${label}: ${targetPath}`)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return
+      }
+      this.debug.log('warn', `Failed to remove ${label}: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 
   /**

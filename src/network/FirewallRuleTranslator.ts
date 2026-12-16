@@ -707,8 +707,6 @@ export class FirewallRuleTranslator {
 
   /**
    * Creates a structured error for validation failures.
-  /**
-   * Creates a structured error for validation failures.
    */
   private static createError (code: NftablesErrorCode, message: string, ruleId?: string): FirewallTranslationError {
     return new FirewallTranslationError(code, message, ruleId)
