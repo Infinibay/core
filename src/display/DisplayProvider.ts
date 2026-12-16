@@ -150,22 +150,27 @@ export class InfiniGpuDisplayProvider implements DisplayProvider {
     }
 
     const safeRenderNode = assertSafePath(renderNode, 'gpuRenderNode')
-    const addr = ctx.addr ?? DEFAULT_SPICE_ADDR
+    const addr = assertSafeOptionValue(
+      process.env.INFINIGPU_SPICE_BIND_ADDR ?? ctx.addr ?? DEFAULT_SPICE_ADDR,
+      'spiceBindAddr'
+    )
     const enableAgent = ctx.enableAgent ?? true
 
-    // Build transport args via SpiceConfig (for remote input/audio/clipboard/fallback stream)
-    // and strip its `-vga qxl` so virtio-vga-gl is the sole primary display device.
+    // Build transport args via SpiceConfig (for internal loopback audio/clipboard/fallback).
+    // In InfiniGPU mode SPICE is published strictly on host loopback behind infinigpu-host's
+    // HMAC-authenticated :9443 server, so disable-ticketing=on and raw PCM (playback-compression=off)
+    // let infinigpu-host capture guest audio with minimal latency.
     const transportConfig = new SpiceConfig({
       port: ctx.port,
       addr,
       password: ctx.password,
-      disableTicketing: !ctx.hasPassword && !ctx.password,
+      disableTicketing: !ctx.password,
       enableAgent,
       imageCompression: 'auto_glz',
       jpegWanCompression: 'auto',
       zlibGlzWanCompression: 'auto',
       streamingVideo: 'filter',
-      playbackCompression: 'on',
+      playbackCompression: 'off',
       gl: false,
       disableCopyPaste: false,
       disableAgentFileXfer: false,

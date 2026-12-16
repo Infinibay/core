@@ -2486,6 +2486,9 @@ export class VMLifecycle {
     password?: string
   ): Promise<void> {
     if (!password) return
+    // In InfiniGPU mode, SPICE is an internal loopback audio transport with
+    // disable-ticketing=on behind infinigpu-host's HMAC-authenticated :9443 server.
+    if (displayType === 'infinigpu') return
     const protocol = displayType === 'vnc' ? 'vnc' : 'spice'
     try {
       await qmpClient.execute('set_password', { protocol, password, connected: 'keep' })
