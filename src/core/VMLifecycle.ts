@@ -32,6 +32,7 @@
 
 import * as fs from 'fs'
 import * as path from 'path'
+import { execFileSync } from 'child_process'
 import { QemuProcess } from './QemuProcess'
 import { QMPClient } from './QMPClient'
 import { QemuCommandBuilder } from './QemuCommandBuilder'
@@ -824,6 +825,26 @@ export class VMLifecycle {
         this.debug.log(`VM ${vmId} was stale 'starting' with no live PID, resetting to 'off' (TAP preserved)`)
       }
 
+      // Self-heal stale 'suspended', 'stopped', 'degraded', or 'crashed' rows
+      // (e.g. after a container/host restart orphaned a VM with no live QEMU process).
+      // Disk-op markers ('backing_up', 'restoring', 'snapshotting', 'deleting', etc.)
+      // are deliberately NOT included here and remain strictly fail-closed.
+      const RECOVERABLE_STALE_STATUSES = ['suspended', 'stopped', 'degraded', 'crashed'] as const
+      const isRecoverableStale = RECOVERABLE_STALE_STATUSES.includes(
+        initialVmConfig.status as typeof RECOVERABLE_STALE_STATUSES[number]
+      )
+      if (isRecoverableStale) {
+        const stalePid = initialVmConfig.configuration?.qemuPid
+        const hasLiveQemu = Boolean(
+          stalePid && this.isProcessAlive(stalePid) && this.pidBelongsToVM(stalePid, initialVmConfig.internalName)
+        )
+        if (!hasLiveQemu) {
+          await this.prisma.updateMachineStatus(vmId, 'off')
+          await this.prisma.clearVolatileMachineConfiguration(vmId)
+          this.debug.log('warn', `VM ${vmId} was stale '${initialVmConfig.status}' with no live QEMU process -> auto-reset to 'off'`)
+        }
+      }
+
       // 3. Atomically transition status to 'starting' with optimistic locking.
       // Re-read AFTER any reset above so version/status are current.
       //
@@ -840,7 +861,7 @@ export class VMLifecycle {
       // hardcode the marker strings.
       let vmConfig = initialVmConfig
       let transitionBase = initialVmConfig
-      if (initialVmConfig.status === 'running' || initialVmConfig.status === 'starting') {
+      if (initialVmConfig.status === 'running' || initialVmConfig.status === 'starting' || isRecoverableStale) {
         const refreshed = await this.prisma.findMachineWithConfig(vmId)
         if (refreshed) transitionBase = refreshed
       }
@@ -2666,21 +2687,67 @@ export class VMLifecycle {
       )
     }
 
+    let usingDbusDisplay = false
     if (config.displayType === 'infinigpu' || config.gpuMode === 'shared') {
       const infiniGpuProvider = new InfiniGpuDisplayProvider()
+      const wantDbus = process.env.INFINIGPU_DBUS_DISPLAY === 'true' && Boolean(config.gpuRenderNode)
+      let dbusSockPath: string | undefined
+      if (wantDbus) {
+        try {
+          const dbusDir = process.env.INFINIGPU_DBUS_DIR ?? '/run/infinigpu-dbus'
+          fs.mkdirSync(dbusDir, { recursive: true, mode: 0o777 })
+          const sockKey = config.uuid ?? config.vmId
+          dbusSockPath = path.join(dbusDir, `${sockKey}.sock`)
+          try { fs.unlinkSync(dbusSockPath) } catch { /* ignore stale */ }
+          // Write a permissive local-socket D-Bus config allowing cross-UID (container root <-> host user)
+          const dbusConfPath = path.join(dbusDir, 'dbus-session.conf')
+          if (!fs.existsSync(dbusConfPath)) {
+            fs.writeFileSync(dbusConfPath, [
+              '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">',
+              '<busconfig>',
+              '  <type>session</type>',
+              '  <auth>EXTERNAL</auth>',
+              '  <auth>ANONYMOUS</auth>',
+              '  <allow_anonymous/>',
+              '  <policy context="default">',
+              '    <allow send_destination="*" eavesdrop="true"/>',
+              '    <allow eavesdrop="true"/>',
+              '    <allow own="*"/>',
+              '  </policy>',
+              '</busconfig>'
+            ].join('\n'), { mode: 0o644 })
+          }
+          // Start a lightweight per-VM session dbus-daemon for QEMU -display dbus,gl=on
+          execFileSync('dbus-daemon', [
+            `--config-file=${dbusConfPath}`,
+            `--address=unix:path=${dbusSockPath}`,
+            '--fork'
+          ], { stdio: 'ignore' })
+          try { fs.chmodSync(dbusSockPath, 0o777) } catch { /* best-effort */ }
+          usingDbusDisplay = true
+          this.debug.log('info', `Started per-VM D-Bus display daemon at ${dbusSockPath}`)
+        } catch (dbusErr) {
+          this.debug.log('warn', `Failed to start per-VM dbus-daemon (${String(dbusErr)}); falling back to egl-headless + VNC`)
+          dbusSockPath = undefined
+          usingDbusDisplay = false
+        }
+      }
       const displayResult = infiniGpuProvider.buildDisplayArgs({
         port: effectiveDisplayPort,
         addr: effectiveDisplayAddr,
         hasPassword: hasDisplayPassword,
         enableAgent: !hasGuestAgent,
         renderNode: config.gpuRenderNode,
-        enableVenus: useVenusSharedMem
+        enableVenus: useVenusSharedMem,
+        displayBackend: usingDbusDisplay ? 'dbus' : 'egl-headless',
+        dbusAddr: dbusSockPath
       })
       builder.applyDisplayProviderResult(displayResult)
       if (displayResult.fellBackToSpice) {
+        usingDbusDisplay = false
         this.debug.log('warn', `InfiniGPU display fell back to SPICE for VM ${config.vmId}: ${displayResult.fallbackReason}`)
       } else {
-        this.debug.log(`InfiniGPU display configured with renderNode=${displayResult.renderNode}, venus=${useVenusSharedMem}`)
+        this.debug.log(`InfiniGPU display configured with renderNode=${displayResult.renderNode}, backend=${usingDbusDisplay ? 'dbus(gl=on)' : 'egl-headless'}, venus=${useVenusSharedMem}`)
       }
     } else if (config.displayType === 'spice') {
       const spiceProvider = new SpiceDisplayProvider()
@@ -2788,11 +2855,11 @@ export class VMLifecycle {
       }
     }
 
-    // Audio device (Intel HDA)
+    // Audio device (Intel HDA -> D-Bus when using -display dbus, else SPICE)
     const enableAudio = config.enableAudio ?? qemuConfig?.enableAudio ?? false
     if (enableAudio) {
-      builder.addAudioDevice()
-      this.debug.log('info', 'Intel HDA audio device enabled')
+      builder.addAudioDevice(usingDbusDisplay ? 'dbus' : 'spice')
+      this.debug.log('info', `Intel HDA audio device enabled (${usingDbusDisplay ? 'dbus' : 'spice'})`)
     }
 
     // Absolute pointer device:

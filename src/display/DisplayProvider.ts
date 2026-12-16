@@ -196,17 +196,30 @@ export class InfiniGpuDisplayProvider implements DisplayProvider {
 
     // Build host GL display backend argument
     const backend = ctx.displayBackend ?? 'egl-headless'
-    let displayArg: string
     if (backend === 'dbus') {
       const dbusParts = ['dbus', 'gl=on', `rendernode=${safeRenderNode}`]
       if (ctx.dbusAddr) {
-        dbusParts.push(`addr=${assertSafePath(ctx.dbusAddr, 'dbusAddr')}`)
+        const safeSock = assertSafePath(ctx.dbusAddr, 'dbusAddr')
+        const addrVal = safeSock.startsWith('unix:') ? safeSock : `unix:path=${safeSock}`
+        dbusParts.push(`addr=${addrVal}`)
       }
-      displayArg = dbusParts.join(',')
-    } else {
-      displayArg = `egl-headless,rendernode=${safeRenderNode}`
+      // QEMU forbids -vnc and -spice alongside -display dbus,gl=on because D-Bus
+      // owns the GL context and provides video (DMA-BUF), input, cursor, and audio.
+      const args: string[] = [
+        '-vga', 'none',
+        '-device', gpuDeviceParts.join(','),
+        '-display', dbusParts.join(',')
+      ]
+      return {
+        effectiveProtocol: 'infinigpu',
+        args,
+        fellBackToSpice: false,
+        attachSpiceAgent: false,
+        renderNode: safeRenderNode
+      }
     }
 
+    const displayArg = `egl-headless,rendernode=${safeRenderNode}`
     const vncDisplay = Math.max(100, (ctx.port - 5900) + 100)
     const vncBindAddr = assertSafeOptionValue(process.env.INFINIGPU_VNC_BIND_ADDR ?? '127.0.0.1', 'vncBindAddr')
 

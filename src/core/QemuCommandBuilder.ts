@@ -1032,13 +1032,12 @@ export class QemuCommandBuilder {
    *
    * @returns this for method chaining
    */
-  addAudioDevice (): this {
+  addAudioDevice (backend: 'spice' | 'dbus' = 'spice'): this {
     // Intel HDA audio controller
     this.args.push('-device', 'intel-hda')
-    // HDA output linked to SPICE audiodev
+    // HDA output linked to SPICE or D-Bus audiodev
     this.args.push('-device', 'hda-duplex,audiodev=audio0')
-    // Audio backend to SPICE
-    this.args.push('-audiodev', 'spice,id=audio0')
+    this.args.push('-audiodev', `${backend},id=audio0`)
     return this
   }
 
