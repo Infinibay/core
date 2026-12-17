@@ -2742,11 +2742,23 @@ export class VMLifecycle {
             '</busconfig>'
           ].join('\n'), { mode: 0o644 })
           // Start a lightweight per-VM session dbus-daemon for QEMU -display dbus,gl=on
-          execFileSync('dbus-daemon', [
+          const dbusPidBuf = execFileSync('dbus-daemon', [
             `--config-file=${dbusConfPath}`,
             `--address=unix:path=${dbusSockPath}`,
-            '--fork'
-          ], { stdio: ['ignore', 'ignore', 'pipe'] })
+            '--fork',
+            '--print-pid'
+          ], { stdio: ['ignore', 'pipe', 'pipe'] })
+          // Restore SCHED_OTHER on dbus-daemon if inherited SCHED_IDLE from node
+          // (e.g. ananicy-cpp BG_CPUIO), since every UpdateDMABUF crosses it while
+          // QEMU holds graphic_hw_gl_block. Best-effort; requires CAP_SYS_NICE.
+          if (process.platform === 'linux') {
+            const dbusPid = Number.parseInt(dbusPidBuf?.toString('utf8').trim() ?? '', 10)
+            if (Number.isInteger(dbusPid) && dbusPid > 0) {
+              try {
+                execFileSync('chrt', ['-o', '-p', '0', String(dbusPid)], { stdio: 'ignore', timeout: 1000 })
+              } catch { /* best-effort */ }
+            }
+          }
           try { fs.chmodSync(dbusSockPath, 0o777) } catch { /* best-effort */ }
           usingDbusDisplay = true
           this.debug.log('info', `Started per-VM D-Bus display daemon at ${dbusSockPath}`)
