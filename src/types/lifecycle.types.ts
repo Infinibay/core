@@ -133,6 +133,12 @@ export interface VMCreateConfig {
    * a device that genuinely needs a blocked syscall family.
    */
   disableSandbox?: boolean
+  /** Optional host directory shared with the guest via virtio-9p */
+  sharedFolder?: { hostPath: string; mountTag: string }
+  /** Optional per-VM client shared folder (InfiniGPU client share) via virtio-9p */
+  clientSharedFolder?: { hostPath: string; mountTag: string }
+  /** Optional Unix socket paths for QEMU usb-redir channels */
+  usbRedirSockets?: string[]
   /** Optional MAC address (auto-generated if not provided) */
   macAddress?: string
   /** Display type (spice, vnc, or infinigpu) */
@@ -466,6 +472,12 @@ export interface VMStartConfig {
    * with the host (e.g. nested/rootless containers that SIGSYS a sandboxed syscall).
    */
   disableSandbox?: boolean
+  /** Optional host directory shared with the guest via virtio-9p */
+  sharedFolder?: { hostPath: string; mountTag: string }
+  /** Optional per-VM client shared folder (InfiniGPU client share) via virtio-9p */
+  clientSharedFolder?: { hostPath: string; mountTag: string }
+  /** Optional Unix socket paths for QEMU usb-redir channels */
+  usbRedirSockets?: string[]
 }
 
 /**

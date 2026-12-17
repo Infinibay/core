@@ -558,7 +558,10 @@ export class VMLifecycle {
             // there is no double-apply / conflict). Unset env => undefined =>
             // current behavior preserved.
             runAsUser: config.runAsUser ?? process.env.INFINIZATION_QEMU_USER,
-            disableSandbox: config.disableSandbox
+            disableSandbox: config.disableSandbox,
+            sharedFolder: config.sharedFolder,
+            clientSharedFolder: config.clientSharedFolder,
+            usbRedirSockets: config.usbRedirSockets
           }
 
           const commandBuilder = this.buildQemuCommand(
@@ -1299,7 +1302,10 @@ export class VMLifecycle {
         // seccomp ON — buildQemuCommand enables it unless disabled here.
         disableSandbox: config?.disableSandbox === true || process.env.INFINIZATION_DISABLE_SANDBOX === '1'
           ? true
-          : undefined
+          : undefined,
+        sharedFolder: config?.sharedFolder,
+        clientSharedFolder: config?.clientSharedFolder,
+        usbRedirSockets: config?.usbRedirSockets
       }
 
       // 14. Create and start QEMU process. Serialize the port re-probe + spawn
@@ -2560,6 +2566,12 @@ export class VMLifecycle {
       disableSandbox?: boolean | null
       /** Unprivileged user to drop QEMU privileges to via -runas. */
       runAsUser?: string | null
+      /** Optional department shared folder exposed via virtio-9p-pci. */
+      sharedFolder?: { hostPath: string; mountTag: string } | null
+      /** Optional per-VM client shared folder exposed via virtio-9p-pci. */
+      clientSharedFolder?: { hostPath: string; mountTag: string } | null
+      /** Optional Unix socket paths for QEMU usb-redir channels. */
+      usbRedirSockets?: string[] | null
     }
   ): QemuCommandBuilder {
     const builder = new QemuCommandBuilder()
@@ -2842,6 +2854,66 @@ export class VMLifecycle {
     if (infiniServiceSocketPath) {
       builder.addInfiniServiceChannel(infiniServiceSocketPath)
       this.debug.log('info', `InfiniService channel enabled: ${infiniServiceSocketPath}`)
+    }
+
+    // Department Shared Folder (VirtIO 9p)
+    const sharedFolder = config.sharedFolder ?? qemuConfig?.sharedFolder
+    if (sharedFolder?.hostPath && sharedFolder?.mountTag) {
+      if (fs.existsSync(sharedFolder.hostPath)) {
+        builder.addSharedFolder(sharedFolder.hostPath, sharedFolder.mountTag)
+        this.debug.log('info', `Shared folder attached via virtio-9p: ${sharedFolder.hostPath} (tag=${sharedFolder.mountTag})`)
+      } else {
+        this.debug.log('warn', `Shared folder path not found on host, skipping: ${sharedFolder.hostPath}`)
+      }
+    }
+
+    // Per-VM InfiniGPU Client Shared Folder (VirtIO 9p) & USB Redirection (usb-redir)
+    const envDbusDir = process.env.INFINIGPU_DBUS_DIR
+    const autoAttachInfiniGpu = Boolean(envDbusDir) || usingDbusDisplay
+    const effectiveDbusDir = envDbusDir || '/run/infinigpu-dbus'
+
+    const clientSharedFolder =
+      config.clientSharedFolder ??
+      qemuConfig?.clientSharedFolder ??
+      (autoAttachInfiniGpu
+        ? {
+            hostPath: path.join(effectiveDbusDir, 'shares', config.vmId),
+            mountTag: 'infinigpu-client-share'
+          }
+        : undefined)
+
+    if (clientSharedFolder?.hostPath && clientSharedFolder?.mountTag) {
+      try {
+        fs.mkdirSync(clientSharedFolder.hostPath, { recursive: true, mode: 0o777 })
+        try { fs.chmodSync(clientSharedFolder.hostPath, 0o777) } catch { /* best-effort */ }
+        builder.addSharedFolder(clientSharedFolder.hostPath, clientSharedFolder.mountTag, 'client')
+        this.debug.log('info', `Client shared folder attached via virtio-9p: ${clientSharedFolder.hostPath} (tag=${clientSharedFolder.mountTag})`)
+      } catch (shareErr) {
+        this.debug.log('warn', `Failed to prepare client shared folder ${clientSharedFolder.hostPath}, skipping: ${String(shareErr)}`)
+      }
+    }
+
+    const usbRedirSockets =
+      config.usbRedirSockets ??
+      qemuConfig?.usbRedirSockets ??
+      (autoAttachInfiniGpu
+        ? [
+            path.join(effectiveDbusDir, `${config.vmId}-usb0.sock`),
+            path.join(effectiveDbusDir, `${config.vmId}-usb1.sock`)
+          ]
+        : undefined)
+
+    if (usbRedirSockets && usbRedirSockets.length > 0) {
+      usbRedirSockets.forEach((sockPath, slot) => {
+        try {
+          fs.mkdirSync(path.dirname(sockPath), { recursive: true, mode: 0o777 })
+          try { fs.unlinkSync(sockPath) } catch { /* ignore stale socket */ }
+          builder.addUsbRedirChannel(sockPath, slot)
+          this.debug.log('info', `USB redirection channel ${slot} attached: ${sockPath}`)
+        } catch (usbErr) {
+          this.debug.log('warn', `Failed to prepare USB redir socket ${sockPath}, skipping slot ${slot}: ${String(usbErr)}`)
+        }
+      })
     }
 
     // VirtIO drivers ISO (secondary CD-ROM for Windows)

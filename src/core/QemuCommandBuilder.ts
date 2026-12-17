@@ -983,6 +983,25 @@ export class QemuCommandBuilder {
     )
   }
 
+  private sharedFolderCount: number = 0
+
+  /**
+   * Share a host directory with the guest via VirtIO 9p (virtio-9p-pci).
+   * Inside Linux guests, mount with:
+   *   mount -t 9p -o trans=virtio,version=9p2000.L <mountTag> /mnt/shared
+   */
+  addSharedFolder (hostPath: string, mountTag: string, idSuffix?: string): this {
+    const safePath = assertSafePath(hostPath, 'sharedFolder.hostPath')
+    const safeTag = assertSafeOptionValue(mountTag, 'sharedFolder.mountTag')
+    const suffix = idSuffix !== undefined
+      ? assertSafeOptionValue(idSuffix, 'sharedFolder.idSuffix')
+      : `dept${this.sharedFolderCount}`
+    this.sharedFolderCount++
+    this.args.push('-fsdev', `local,id=fsdev_${suffix},path=${safePath},security_model=mapped-xattr`)
+    this.args.push('-device', `virtio-9p-pci,id=fs_${suffix},fsdev=fsdev_${suffix},mount_tag=${safeTag}`)
+    return this
+  }
+
   // ===========================================================================
   // Additional CD-ROM Support
   // ===========================================================================
@@ -1092,6 +1111,25 @@ export class QemuCommandBuilder {
   addUsbKeyboard (): this {
     this.ensureUsbController()
     this.args.push('-device', 'usb-kbd')
+    return this
+  }
+
+  /**
+   * Add a QEMU USB redirection channel (`usb-redir`) over a Unix domain socket.
+   * Ensures a `qemu-xhci` USB controller is attached (even on Linux VMs that use
+   * virtio-tablet-pci for mouse input).
+   *
+   * @param socketPath - Path to Unix socket (QEMU listens with server=on,wait=off)
+   * @param slot - Non-negative integer slot index for unique chardev/device IDs
+   */
+  addUsbRedirChannel (socketPath: string, slot: number): this {
+    if (!Number.isInteger(slot) || slot < 0) {
+      throw new Error(`Invalid USB redirection slot: ${slot}`)
+    }
+    this.ensureUsbController()
+    const safePath = assertSafePath(socketPath, `usbRedir[${slot}].socketPath`)
+    this.args.push('-chardev', `socket,id=usbredir${slot},path=${safePath},server=on,wait=off`)
+    this.args.push('-device', `usb-redir,chardev=usbredir${slot},id=usbredirdev${slot}`)
     return this
   }
 
