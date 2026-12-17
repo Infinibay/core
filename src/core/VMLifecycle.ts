@@ -2612,9 +2612,17 @@ export class VMLifecycle {
     } else {
       builder.setMachine(effectiveMachineType)
     }
+    const isWindowsGuest = config.os.toLowerCase().includes('windows')
+    const cpuFeatures: string[] = []
+    if (effectiveCpuModel === 'host') {
+      cpuFeatures.push('host-cache-info=on')
+      if (isWindowsGuest) {
+        cpuFeatures.push('hv_relaxed', 'hv_vapic', 'hv_spinlocks=0x1fff', 'hv_time', 'hv_vpindex', 'hv_synic', 'hv_stimer')
+      }
+    }
     builder
-      .setRtc('utc')
-      .setCpu(effectiveCpuModel, config.cpuCores)
+      .setRtc('utc', { clock: 'host', driftfix: 'slew' })
+      .setCpu(effectiveCpuModel, config.cpuCores, undefined, undefined, cpuFeatures)
       .setMemory(config.ramGB)
 
     // Validate diskPaths and disks array lengths match
@@ -2633,16 +2641,19 @@ export class VMLifecycle {
       format: (diskConfig.format ?? DEFAULT_DISK_FORMAT) as 'qcow2' | 'raw',
       bus: (diskConfig.bus ?? effectiveDiskBus) as 'virtio' | 'scsi' | 'ide' | 'sata',
       cache: (diskConfig.cache ?? effectiveDiskCacheMode) as 'writeback' | 'writethrough' | 'none' | 'unsafe',
-      discard: diskConfig.discard ?? true
+      discard: diskConfig.discard ?? true,
+      iothread: (diskConfig.bus ?? effectiveDiskBus) === 'virtio'
     }))
     builder.addDisks(diskOptions)
 
     // Network
+    const useVhostNet = effectiveNetworkModel === 'virtio-net-pci' && fs.existsSync('/dev/vhost-net')
     builder.addNetwork({
       tapName: tapDevice,
       mac: macAddress,
       model: effectiveNetworkModel,
-      queues: effectiveNetworkQueues
+      queues: effectiveNetworkQueues,
+      vhost: useVhostNet
     })
 
     // Memory balloon for dynamic memory management (enabled by default unless explicitly disabled)

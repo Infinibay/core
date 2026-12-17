@@ -17,7 +17,7 @@ import { SpiceConfig } from '../display/SpiceConfig'
 import { VncConfig } from '../display/VncConfig'
 import { DisplayProviderResult } from '../display/DisplayProvider'
 import { CpuPinningAdapter, PinningStrategy, CpuPinningResult } from '../cpu/CpuPinningAdapter'
-import { assertSafeOptionValue, assertSafePath, assertInEnum } from '../utils/qemuArgSafety'
+import { assertSafeOptionValue, assertSafePath, assertInEnum, QemuArgValidationError } from '../utils/qemuArgSafety'
 import { ROMS_DIR } from '../config/systemPaths'
 
 /** Whitelists for per-disk enum fields — values that splice into the -drive
@@ -25,6 +25,8 @@ import { ROMS_DIR } from '../config/systemPaths'
 const ALLOWED_DISK_FORMATS: readonly string[] = ['qcow2', 'raw']
 const ALLOWED_DISK_BUSES: readonly string[] = ['virtio', 'sata', 'scsi', 'ide']
 const ALLOWED_DISK_CACHES: readonly string[] = ['none', 'writeback', 'writethrough', 'directsync', 'unsafe']
+/** Strict pattern for validated `-cpu` feature flags (e.g. `hv_time`, `hv_spinlocks=0x1fff`, `host-cache-info=on`). */
+const SAFE_CPU_FEATURE_REGEX = /^[a-zA-Z0-9_+-]+(=[a-zA-Z0-9_x+-]+)?$/
 
 /**
  * Result of buildCommand() containing the binary and arguments separately
@@ -201,8 +203,15 @@ export class QemuCommandBuilder {
    * command channel (fail-closed on the agent's freshness window).
    * @param base - 'utc' (default) or 'localtime'
    */
-  setRtc (base: 'utc' | 'localtime' = 'utc'): this {
-    this.args.push('-rtc', `base=${base}`)
+  setRtc (base: 'utc' | 'localtime' = 'utc', options?: { clock?: 'host' | 'rt' | 'vm'; driftfix?: 'none' | 'slew' }): this {
+    let rtcArg = `base=${base}`
+    if (options?.clock) {
+      rtcArg += `,clock=${assertInEnum(options.clock, ['host', 'rt', 'vm'], 'rtc.clock')}`
+    }
+    if (options?.driftfix) {
+      rtcArg += `,driftfix=${assertInEnum(options.driftfix, ['none', 'slew'], 'rtc.driftfix')}`
+    }
+    this.args.push('-rtc', rtcArg)
     return this
   }
 
@@ -213,10 +222,19 @@ export class QemuCommandBuilder {
    * @param threads - Threads per core (optional)
    * @param sockets - Number of sockets (optional)
    */
-  setCpu (model: string, cores?: number, threads?: number, sockets?: number): this {
+  setCpu (model: string, cores?: number, threads?: number, sockets?: number, features?: readonly string[]): this {
     // -cpu is a comma-delimited list (e.g. host,enforce=off,-vmx); reject any
     // value that could splice extra feature flags / sub-options.
-    this.args.push('-cpu', assertSafeOptionValue(model, 'cpuModel'))
+    const cpuParts = [assertSafeOptionValue(model, 'cpuModel')]
+    if (features && features.length > 0) {
+      for (const feat of features) {
+        if (typeof feat !== 'string' || !SAFE_CPU_FEATURE_REGEX.test(feat)) {
+          throw new QemuArgValidationError(`cpuFeatures contains an invalid CPU feature flag: '${feat}'`)
+        }
+        cpuParts.push(feat)
+      }
+    }
+    this.args.push('-cpu', cpuParts.join(','))
     if (cores !== undefined) {
       let smpArg = `cores=${cores}`
       if (threads !== undefined) {
@@ -294,11 +312,23 @@ export class QemuCommandBuilder {
       const cache = assertInEnum(disk.cache, ALLOWED_DISK_CACHES, `disk[${index}].cache`)
       // file.locking=on makes qemu-img's lock a reliable backstop against a second
       // process (snapshot/convert) opening the same image while the VM runs.
-      let driveArg = `file=${file},format=${format},if=${bus},cache=${cache},file.locking=on,index=${index}`
-      if (disk.discard) {
-        driveArg += ',discard=unmap'
+      if (bus === 'virtio' && disk.iothread === true) {
+        const iothreadId = `iothread${index}`
+        const driveId = `drive${index}`
+        let driveArg = `file=${file},format=${format},if=none,id=${driveId},cache=${cache},file.locking=on`
+        if (disk.discard) {
+          driveArg += ',discard=unmap'
+        }
+        this.args.push('-object', `iothread,id=${iothreadId}`)
+        this.args.push('-drive', driveArg)
+        this.args.push('-device', `virtio-blk-pci,drive=${driveId},iothread=${iothreadId}`)
+      } else {
+        let driveArg = `file=${file},format=${format},if=${bus},cache=${cache},file.locking=on,index=${index}`
+        if (disk.discard) {
+          driveArg += ',discard=unmap'
+        }
+        this.args.push('-drive', driveArg)
       }
-      this.args.push('-drive', driveArg)
     })
     return this
   }
@@ -309,13 +339,16 @@ export class QemuCommandBuilder {
    */
   addNetwork (options: NetworkOptions): this {
     const safeTap = assertSafeOptionValue(options.tapName, 'network.tapName')
+    const safeModel = assertSafeOptionValue(options.model, 'network.model')
     let netdevArg = `tap,id=net0,ifname=${safeTap},script=no,downscript=no`
-    if (options.queues !== undefined && options.queues > 1) {
+    const hasMultiQueue = options.queues !== undefined && options.queues > 1
+    if (hasMultiQueue) {
       netdevArg += `,queues=${options.queues},vhost=on`
+    } else if (options.vhost === true && safeModel === 'virtio-net-pci') {
+      netdevArg += ',vhost=on'
     }
     this.args.push('-netdev', netdevArg)
 
-    const safeModel = assertSafeOptionValue(options.model, 'network.model')
     const safeMac = assertSafeOptionValue(options.mac, 'network.mac')
     let deviceArg = `${safeModel},netdev=net0,mac=${safeMac}`
     if (options.queues !== undefined && options.queues > 1) {

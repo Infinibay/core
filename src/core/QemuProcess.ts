@@ -1,4 +1,4 @@
-import { ChildProcess, spawn } from 'child_process'
+import { ChildProcess, execFile, spawn } from 'child_process'
 import * as fs from 'fs'
 import { promises as fsPromises } from 'fs'
 import { Debugger } from '../utils/debug'
@@ -336,6 +336,9 @@ export class QemuProcess {
 
         if (startCompleted) return
         startCompleted = true
+        if (this.pid) {
+          this.ensureNormalScheduling(this.pid)
+        }
         this.debug.log(`VM ${this.vmId} ready`)
         resolve()
       }
@@ -377,6 +380,29 @@ export class QemuProcess {
           .catch(handleStartupError)
       }
     })
+  }
+
+  /**
+   * Best-effort reset of QEMU's scheduling policy to SCHED_OTHER (all threads).
+   * Host daemons such as ananicy-cpp place `node` into SCHED_IDLE (BG_CPUIO),
+   * which child QEMU processes inherit while `qemu.rules` (Heavy_CPU) only sets
+   * nice=9 without restoring the scheduling policy. Requires CAP_SYS_NICE.
+   */
+  private ensureNormalScheduling (pid: number): void {
+    if (process.platform !== 'linux' || typeof execFile !== 'function' || pid <= 0) {
+      return
+    }
+    try {
+      execFile('chrt', ['-o', '-a', '-p', '0', String(pid)], { timeout: 1000 }, (err) => {
+        if (err) {
+          this.debug.log(`VM ${this.vmId}: skipped SCHED_OTHER reset for PID ${pid} (${err.message})`)
+        } else {
+          this.debug.log(`VM ${this.vmId}: ensured SCHED_OTHER scheduling policy for PID ${pid}`)
+        }
+      })
+    } catch {
+      /* best effort */
+    }
   }
 
   /**

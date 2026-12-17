@@ -164,6 +164,8 @@ export interface DiskOptions {
   bus: DiskBus
   cache: CacheMode
   discard?: boolean
+  /** Offload VirtIO block I/O onto a dedicated QEMU IOThread (keeps BQL/main thread free). */
+  iothread?: boolean
 }
 
 /**
@@ -174,6 +176,8 @@ export interface NetworkOptions {
   mac: string
   model: 'virtio-net-pci' | 'e1000'
   queues?: number
+  /** Enable kernel vhost-net acceleration (requires /dev/vhost-net and virtio-net-pci). */
+  vhost?: boolean
 }
 
 /**
