@@ -35,6 +35,8 @@ export interface DisplayProviderContext {
   displayBackend?: 'egl-headless' | 'dbus'
   /** Optional D-Bus address when displayBackend === 'dbus' */
   dbusAddr?: string
+  /** Optional QEMU audiodev ID to attach to -display dbus (e.g. 'audio0') */
+  audioDev?: string
   /** Optional injectable fs.existsSync predicate for deterministic unit testing */
   existsSync?: (filePath: string) => boolean
 }
@@ -202,6 +204,9 @@ export class InfiniGpuDisplayProvider implements DisplayProvider {
         const safeSock = assertSafePath(ctx.dbusAddr, 'dbusAddr')
         const addrVal = safeSock.startsWith('unix:') ? safeSock : `unix:path=${safeSock}`
         dbusParts.push(`addr=${addrVal}`)
+      }
+      if (ctx.audioDev) {
+        dbusParts.push(`audiodev=${assertSafeOptionValue(ctx.audioDev, 'audioDev')}`)
       }
       // QEMU forbids -vnc and -spice alongside -display dbus,gl=on because D-Bus
       // owns the GL context and provides video (DMA-BUF), input, cursor, and audio.

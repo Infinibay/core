@@ -2708,42 +2708,46 @@ export class VMLifecycle {
         try {
           const dbusDir = process.env.INFINIGPU_DBUS_DIR ?? '/run/infinigpu-dbus'
           fs.mkdirSync(dbusDir, { recursive: true, mode: 0o777 })
-          const sockKey = config.uuid ?? config.vmId
+          const sockKey = config.vmId
           dbusSockPath = path.join(dbusDir, `${sockKey}.sock`)
           try { fs.unlinkSync(dbusSockPath) } catch { /* ignore stale */ }
-          // Write a permissive local-socket D-Bus config allowing cross-UID (container root <-> host user)
+          // Write a permissive local-socket D-Bus config allowing cross-UID (container root <-> host user).
+          // Always rewrite so stale configs missing <listen> are repaired automatically.
           const dbusConfPath = path.join(dbusDir, 'dbus-session.conf')
-          if (!fs.existsSync(dbusConfPath)) {
-            fs.writeFileSync(dbusConfPath, [
-              '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">',
-              '<busconfig>',
-              '  <type>session</type>',
-              '  <auth>EXTERNAL</auth>',
-              '  <auth>ANONYMOUS</auth>',
-              '  <allow_anonymous/>',
-              '  <policy context="default">',
-              '    <allow send_destination="*" eavesdrop="true"/>',
-              '    <allow eavesdrop="true"/>',
-              '    <allow own="*"/>',
-              '  </policy>',
-              '</busconfig>'
-            ].join('\n'), { mode: 0o644 })
-          }
+          fs.writeFileSync(dbusConfPath, [
+            '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">',
+            '<busconfig>',
+            '  <type>session</type>',
+            '  <listen>unix:tmpdir=/tmp</listen>',
+            '  <auth>EXTERNAL</auth>',
+            '  <auth>ANONYMOUS</auth>',
+            '  <allow_anonymous/>',
+            '  <policy context="default">',
+            '    <allow user="*"/>',
+            '    <allow send_destination="*" eavesdrop="true"/>',
+            '    <allow eavesdrop="true"/>',
+            '    <allow own="*"/>',
+            '  </policy>',
+            '</busconfig>'
+          ].join('\n'), { mode: 0o644 })
           // Start a lightweight per-VM session dbus-daemon for QEMU -display dbus,gl=on
           execFileSync('dbus-daemon', [
             `--config-file=${dbusConfPath}`,
             `--address=unix:path=${dbusSockPath}`,
             '--fork'
-          ], { stdio: 'ignore' })
+          ], { stdio: ['ignore', 'ignore', 'pipe'] })
           try { fs.chmodSync(dbusSockPath, 0o777) } catch { /* best-effort */ }
           usingDbusDisplay = true
           this.debug.log('info', `Started per-VM D-Bus display daemon at ${dbusSockPath}`)
         } catch (dbusErr) {
-          this.debug.log('warn', `Failed to start per-VM dbus-daemon (${String(dbusErr)}); falling back to egl-headless + VNC`)
+          const stderr = (dbusErr as { stderr?: Buffer | string })?.stderr?.toString().trim()
+          const detail = stderr ? `${String(dbusErr)} | stderr: ${stderr}` : String(dbusErr)
+          this.debug.log('warn', `Failed to start per-VM dbus-daemon (${detail}); falling back to egl-headless + VNC`)
           dbusSockPath = undefined
           usingDbusDisplay = false
         }
       }
+      const enableAudioForDisplay = config.enableAudio ?? qemuConfig?.enableAudio ?? false
       const displayResult = infiniGpuProvider.buildDisplayArgs({
         port: effectiveDisplayPort,
         addr: effectiveDisplayAddr,
@@ -2752,7 +2756,8 @@ export class VMLifecycle {
         renderNode: config.gpuRenderNode,
         enableVenus: useVenusSharedMem,
         displayBackend: usingDbusDisplay ? 'dbus' : 'egl-headless',
-        dbusAddr: dbusSockPath
+        dbusAddr: dbusSockPath,
+        audioDev: usingDbusDisplay && enableAudioForDisplay ? 'audio0' : undefined
       })
       builder.applyDisplayProviderResult(displayResult)
       if (displayResult.fellBackToSpice) {
