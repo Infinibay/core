@@ -2862,11 +2862,15 @@ export class VMLifecycle {
     // TPM 2.0 device (required for Windows 11)
     const tpmSocketPath = config.tpmSocketPath ?? qemuConfig?.tpmSocketPath
     if (tpmSocketPath) {
-      if (fs.existsSync(tpmSocketPath) || this.isSocketListening(tpmSocketPath)) {
+      let tpmReady = fs.existsSync(tpmSocketPath) || this.isSocketListening(tpmSocketPath)
+      if (!tpmReady) {
+        tpmReady = this.ensureSwtpmRunning(config.vmId, tpmSocketPath)
+      }
+      if (tpmReady) {
         builder.addTPM(tpmSocketPath)
         this.debug.log('info', `TPM 2.0 enabled via socket: ${tpmSocketPath}`)
       } else {
-        this.debug.log('warn', `TPM socket not found: ${tpmSocketPath}. TPM will not be available.`)
+        this.debug.log('warn', `TPM socket not found and swtpm could not be started: ${tpmSocketPath}. TPM will not be available.`)
       }
     }
 
@@ -3084,6 +3088,45 @@ export class VMLifecycle {
       const stats = fs.statSync(socketPath)
       return stats.isSocket()
     } catch {
+      return false
+    }
+  }
+
+  /**
+   * Starts a per-VM `swtpm` TPM 2.0 emulator daemon bound to `tpmSocketPath`.
+   * Uses `--terminate` so swtpm exits automatically when QEMU disconnects, and
+   * persists TPM NVRAM state under `${diskDir}/tpm-${vmId}` across reboots.
+   */
+  private ensureSwtpmRunning (vmId: string, tpmSocketPath: string): boolean {
+    try {
+      const safeVmId = vmId.replace(/[^A-Za-z0-9._-]/g, '_')
+      const tpmStateDir = path.join(this.diskDir, `tpm-${safeVmId}`)
+      fs.mkdirSync(tpmStateDir, { recursive: true, mode: 0o700 })
+      fs.mkdirSync(path.dirname(tpmSocketPath), { recursive: true, mode: 0o755 })
+      try { fs.unlinkSync(tpmSocketPath) } catch { /* ignore stale */ }
+
+      execFileSync('swtpm', [
+        'socket',
+        '--tpmstate', `dir=${tpmStateDir}`,
+        '--ctrl', `type=unixio,path=${tpmSocketPath}`,
+        '--tpm2',
+        '--terminate',
+        '--daemon'
+      ], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000 })
+
+      const deadline = Date.now() + 2000
+      while (Date.now() < deadline) {
+        if (this.isSocketListening(tpmSocketPath)) {
+          this.debug.log('info', `Started swtpm TPM 2.0 daemon for VM ${vmId} at ${tpmSocketPath}`)
+          return true
+        }
+        execFileSync('sleep', ['0.05'], { stdio: 'ignore' })
+      }
+      return this.isSocketListening(tpmSocketPath)
+    } catch (err) {
+      const stderr = (err as { stderr?: Buffer | string })?.stderr?.toString().trim()
+      const detail = stderr ? `${String(err)} | stderr: ${stderr}` : String(err)
+      this.debug.log('warn', `Failed to start swtpm for VM ${vmId}: ${detail}`)
       return false
     }
   }
