@@ -526,6 +526,112 @@ export class QemuCommandBuilder {
   }
 
   /**
+   * Attach a per-VM Helios ivshmem-plain shared memory PCI BAR2 device.
+   * Works on both Linux (PCI resource2 / UIO) and Windows (signed virtio-win ivshmem.sys).
+   *
+   * @param shmPath - Backing tmpfs path under HELIOS_SHM_DIR (default `/dev/shm/helios`)
+   * @param sizeMB - Shared memory size in MiB (power of two in [64, 4096], default 256)
+   */
+  addHeliosIvshmem (shmPath: string, sizeMB: number): this {
+    assertSafePath(shmPath, 'heliosShmPath')
+    const allowedDir = (process.env.HELIOS_SHM_DIR ?? '/dev/shm/helios').replace(/\/+$/, '') + '/'
+    const resolved = path.resolve(shmPath)
+    if (!resolved.startsWith(allowedDir)) {
+      throw new QemuArgValidationError(`heliosShmPath must reside under ${allowedDir}`)
+    }
+    const isPow2 =
+      Number.isInteger(sizeMB) &&
+      sizeMB >= 64 &&
+      sizeMB <= 4096 &&
+      (sizeMB & (sizeMB - 1)) === 0
+    if (!isPow2) {
+      throw new QemuArgValidationError(
+        `heliosShmSizeMB must be a power of two in [64, 4096], got ${sizeMB}`
+      )
+    }
+    this.args.push(
+      '-object',
+      `memory-backend-file,id=helios-shm0,mem-path=${resolved},size=${sizeMB}M,share=on`,
+      '-device',
+      'ivshmem-plain,id=helios-ivshmem0,memdev=helios-shm0'
+    )
+    return this
+  }
+
+  /**
+   * Attach a per-VM vhost-vsock-pci device for Helios guest control/doorbells/SHM fallback.
+   * Emits the device ONLY when `/dev/vhost-vsock` exists and is readable+writable.
+   *
+   * @param guestCid - Unique AF_VSOCK guest CID in [3, 65535]
+   */
+  addHeliosVsock (
+    guestCid: number,
+    options?: {
+      devicePath?: string
+      checkAccessible?: (devicePath: string) => boolean
+    }
+  ): this {
+    if (!Number.isInteger(guestCid) || guestCid < 3 || guestCid > 65535) {
+      throw new QemuArgValidationError(
+        `heliosVsockCid must be an integer in [3, 65535], got ${guestCid}`
+      )
+    }
+    const devPath = options?.devicePath ?? '/dev/vhost-vsock'
+    const isAccessible = options?.checkAccessible
+      ? options.checkAccessible(devPath)
+      : (() => {
+          try {
+            fs.accessSync(devPath, fs.constants.R_OK | fs.constants.W_OK)
+            return true
+          } catch {
+            return false
+          }
+        })()
+    if (!isAccessible) {
+      return this
+    }
+    this.args.push('-device', `vhost-vsock-pci,id=helios-vsock0,guest-cid=${guestCid}`)
+    return this
+  }
+
+  /**
+   * Configure a lightweight 2D boot/console display (`virtio-vga` with GL disabled) for Helios
+   * VMs so QEMU never initializes virglrenderer/Venus or holds `graphic_hw_gl_block`.
+   */
+  addHeliosDisplay (options: {
+    displayBackend: 'dbus' | 'vnc'
+    dbusAddr?: string
+    audioDev?: string
+    vncBindAddr?: string
+    vncDisplay?: number
+  }): this {
+    this.args.push('-vga', 'none', '-device', 'virtio-vga')
+    if (options.displayBackend === 'dbus') {
+      const dbusParts = ['dbus', 'gl=off']
+      if (options.dbusAddr) {
+        const safeSock = assertSafePath(options.dbusAddr, 'heliosDisplay.dbusAddr')
+        const addrVal = safeSock.startsWith('unix:') ? safeSock : `unix:path=${safeSock}`
+        dbusParts.push(`addr=${addrVal}`)
+      }
+      if (options.audioDev) {
+        dbusParts.push(`audiodev=${assertSafeOptionValue(options.audioDev, 'heliosDisplay.audioDev')}`)
+      }
+      this.args.push('-display', dbusParts.join(','))
+    } else {
+      const vncBindAddr = assertSafeOptionValue(
+        options.vncBindAddr ?? process.env.INFINIGPU_VNC_BIND_ADDR ?? '127.0.0.1',
+        'heliosDisplay.vncBindAddr'
+      )
+      const vncDisplay = options.vncDisplay ?? 100
+      if (!Number.isInteger(vncDisplay) || vncDisplay < 0 || vncDisplay > 60000) {
+        throw new QemuArgValidationError(`invalid heliosDisplay.vncDisplay: ${vncDisplay}`)
+      }
+      this.args.push('-display', 'none', '-vnc', `${vncBindAddr}:${vncDisplay}`)
+    }
+    return this
+  }
+
+  /**
    * Apply a DisplayProviderResult (from SpiceDisplayProvider or InfiniGpuDisplayProvider),
    * appending its generated QEMU arguments and attaching the SPICE vdagent virtio-serial
    * channel when requested.

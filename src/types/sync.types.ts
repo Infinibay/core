@@ -28,7 +28,9 @@ export interface MachineConfigurationRecord {
   tapDeviceName: string | null
   qmpSocketPath: string | null
   guestAgentSocketPath: string | null
-  infiniServiceSocketPath: string | null
+  agentSocketPath: string | null
+  /** @deprecated Alias for `agentSocketPath` */
+  infiniServiceSocketPath?: string | null
 }
 
 /**

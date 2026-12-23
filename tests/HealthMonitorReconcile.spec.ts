@@ -28,7 +28,7 @@ function cfg (qemuPid: number | null): RunningVMRecord['MachineConfiguration'] {
     tapDeviceName: null,
     qmpSocketPath: null,
     guestAgentSocketPath: null,
-    infiniServiceSocketPath: null
+    agentSocketPath: null
   }
 }
 

@@ -1,7 +1,12 @@
 {
-  "name": "@infinibay/infinization",
+  "name": "@infinibay/core",
   "version": "0.7.1",
-  "description": "Custom virtualization solution for managing QEMU VMs",
+  "description": "Infinibay Core — custom virtualization engine for managing QEMU VMs",
+  "homepage": "https://github.com/infinibay/core",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/infinibay/core.git"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "files": [

@@ -440,7 +440,7 @@ export class BackupError extends Error {
 // =============================================================================
 
 /** Default directory for storing backup files */
-export const DEFAULT_BACKUP_DIR = '/var/lib/infinization/backups'
+export const DEFAULT_BACKUP_DIR = '/var/lib/infinibay/backups'
 
 /** Default backup type */
 export const DEFAULT_BACKUP_TYPE = BackupType.FULL

@@ -37,6 +37,7 @@ import { isProcessAlive as sharedIsProcessAlive, forceKillProcess, pidIdentitySt
 import { KeyedMutex } from '../utils/KeyedMutex'
 import { isPrismaAdapterError } from '../types/db.types'
 import { DEFAULT_PIDFILE_DIR } from '../types/lifecycle.types'
+import { getCoreEnv } from '../config/systemPaths'
 
 /**
  * HealthMonitor configuration extended with the optional facade vmLock.
@@ -297,7 +298,7 @@ export class HealthMonitor extends EventEmitter {
     this.nftables = new NftablesService()
     this.cgroupsManager = new CgroupsManager()
     this.debug = new Debugger('health-monitor')
-    this.pidfileDir = config?.pidfileDir ?? DEFAULT_PIDFILE_DIR
+    this.pidfileDir = config?.pidfileDir ?? getCoreEnv('INFINIBAY_CORE_PID_DIR', 'INFINIZATION_PID_DIR') ?? DEFAULT_PIDFILE_DIR
 
     // Default 'error' listener: an unhandled 'error' emit on an EventEmitter
     // throws and would crash the privileged backend. A real consumer listener
@@ -1009,14 +1010,15 @@ export class HealthMonitor extends EventEmitter {
       )
     }
 
-    // InfiniService socket cleanup
-    if (config.infiniServiceSocketPath) {
+    // Infinibay Agent socket cleanup
+    const agentSocketPath = config.agentSocketPath ?? config.infiniServiceSocketPath
+    if (agentSocketPath) {
       await orchestrator.executeCleanup(
         CleanupResourceType.QMP_SOCKET,
-        config.infiniServiceSocketPath,
+        agentSocketPath,
         async () => {
-          if (fs.existsSync(config.infiniServiceSocketPath!)) {
-            fs.unlinkSync(config.infiniServiceSocketPath!)
+          if (fs.existsSync(agentSocketPath)) {
+            fs.unlinkSync(agentSocketPath)
           }
         }
       )

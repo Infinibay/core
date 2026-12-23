@@ -52,7 +52,7 @@ function pinnedCrashedVM (): RunningVMRecord {
       tapDeviceName: 'tap-pinned',
       qmpSocketPath: null,
       guestAgentSocketPath: null,
-      infiniServiceSocketPath: null
+      agentSocketPath: null
     }
   } as unknown as RunningVMRecord
 }

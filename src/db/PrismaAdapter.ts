@@ -103,9 +103,9 @@ interface PrismaMachineConfigurationRecord {
   virtioDriversIso?: string | null
   enableAudio?: boolean | null
   enableUsbTablet?: boolean | null
-  // Socket paths for guest agent and infini service
+  // Socket paths for guest agent and Infinibay Agent
   guestAgentSocketPath?: string | null
-  infiniServiceSocketPath?: string | null
+  agentSocketPath?: string | null
 }
 
 /**
@@ -256,7 +256,7 @@ const MACHINE_CONFIG_SELECT = {
   // USB tablet and NUMA-pinning config.
   tpmSocketPath: true,
   guestAgentSocketPath: true,
-  infiniServiceSocketPath: true,
+  agentSocketPath: true,
   virtioDriversIso: true,
   enableAudio: true,
   enableUsbTablet: true
@@ -272,7 +272,7 @@ const RUNNING_VM_CONFIG_SELECT = {
   tapDeviceName: true,
   qmpSocketPath: true,
   guestAgentSocketPath: true,
-  infiniServiceSocketPath: true
+  agentSocketPath: true
 } as const
 
 // =============================================================================
@@ -426,7 +426,8 @@ export class PrismaAdapter implements DatabaseAdapter {
               tapDeviceName: machine.configuration.tapDeviceName,
               qmpSocketPath: machine.configuration.qmpSocketPath,
               guestAgentSocketPath: machine.configuration.guestAgentSocketPath ?? null,
-              infiniServiceSocketPath: machine.configuration.infiniServiceSocketPath ?? null
+              agentSocketPath: machine.configuration.agentSocketPath ?? null,
+              infiniServiceSocketPath: machine.configuration.agentSocketPath ?? null
             }
           : null
       }
@@ -527,7 +528,8 @@ export class PrismaAdapter implements DatabaseAdapter {
               tapDeviceName: machine.configuration.tapDeviceName,
               qmpSocketPath: machine.configuration.qmpSocketPath,
               guestAgentSocketPath: machine.configuration.guestAgentSocketPath ?? null,
-              infiniServiceSocketPath: machine.configuration.infiniServiceSocketPath ?? null
+              agentSocketPath: machine.configuration.agentSocketPath ?? null,
+              infiniServiceSocketPath: machine.configuration.agentSocketPath ?? null
             }
           : null
       }))
@@ -573,7 +575,8 @@ export class PrismaAdapter implements DatabaseAdapter {
               tapDeviceName: machine.configuration.tapDeviceName,
               qmpSocketPath: machine.configuration.qmpSocketPath,
               guestAgentSocketPath: machine.configuration.guestAgentSocketPath ?? null,
-              infiniServiceSocketPath: machine.configuration.infiniServiceSocketPath ?? null
+              agentSocketPath: machine.configuration.agentSocketPath ?? null,
+              infiniServiceSocketPath: machine.configuration.agentSocketPath ?? null
             }
           : null
       }))
@@ -728,15 +731,21 @@ export class PrismaAdapter implements DatabaseAdapter {
     }
 
     try {
+      const { infiniServiceSocketPath: legacyAgentSocketPath, ...rest } = config
+      const normalizedUpdate: Record<string, unknown> = { ...rest }
+      if (normalizedUpdate.agentSocketPath === undefined && legacyAgentSocketPath !== undefined) {
+        normalizedUpdate.agentSocketPath = legacyAgentSocketPath
+      }
+
       const data = {
         machineId,
-        ...config
+        ...normalizedUpdate
       }
 
       await this.prisma.machineConfiguration.upsert({
         where: { machineId },
         create: data,
-        update: config
+        update: normalizedUpdate
       })
 
       this.debug.log('info', `Configuration updated: ${machineId}`)
@@ -1234,7 +1243,8 @@ export class PrismaAdapter implements DatabaseAdapter {
       // Advanced device configuration
       tpmSocketPath: config.tpmSocketPath ?? null,
       guestAgentSocketPath: config.guestAgentSocketPath ?? null,
-      infiniServiceSocketPath: config.infiniServiceSocketPath ?? null,
+      agentSocketPath: config.agentSocketPath ?? null,
+      infiniServiceSocketPath: config.agentSocketPath ?? null,
       virtioDriversIso: config.virtioDriversIso ?? null,
       enableAudio: config.enableAudio ?? null,
       enableUsbTablet: config.enableUsbTablet ?? null

@@ -54,7 +54,7 @@ describe('P0 Hardening Regressions', () => {
           qmpSocketPath: `/var/run/qemu/${internalName}.sock`,
           tapDeviceName: 'vnet-susp01',
           guestAgentSocketPath: null,
-          infiniServiceSocketPath: null
+          agentSocketPath: null
         }
       }
 

@@ -95,7 +95,7 @@ function fullConfigRow () {
     cpuPinningStrategy: 'hybrid',
     tpmSocketPath: '/run/swtpm/m-1.sock',
     guestAgentSocketPath: '/run/qga/m-1.sock',
-    infiniServiceSocketPath: '/run/infini/m-1.sock',
+    agentSocketPath: '/run/infini/m-1.sock',
     virtioDriversIso: '/var/lib/iso/virtio-win.iso',
     enableAudio: true,
     enableUsbTablet: true
@@ -485,6 +485,7 @@ describe('configuration mapper round-trips advanced columns', () => {
     expect(c).toBeTruthy()
     expect(c?.tpmSocketPath).toBe('/run/swtpm/m-1.sock')
     expect(c?.guestAgentSocketPath).toBe('/run/qga/m-1.sock')
+    expect(c?.agentSocketPath).toBe('/run/infini/m-1.sock')
     expect(c?.infiniServiceSocketPath).toBe('/run/infini/m-1.sock')
     expect(c?.virtioDriversIso).toBe('/var/lib/iso/virtio-win.iso')
     expect(c?.enableNumaCtlPinning).toBe(true)
@@ -527,7 +528,7 @@ describe('RunningVMRecord.internalName cross-unit contract', () => {
               tapDeviceName: 'vnet-1',
               qmpSocketPath: '/run/qmp/m-1.sock',
               guestAgentSocketPath: '/run/qga/m-1.sock',
-              infiniServiceSocketPath: '/run/infini/m-1.sock'
+              agentSocketPath: '/run/infini/m-1.sock'
             }
           }
         ]

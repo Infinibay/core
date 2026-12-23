@@ -99,7 +99,7 @@ describe('EventHandler Guest-Initiated Shutdown Cleanup', () => {
         qemuPid: testQemuPid,
         tapDeviceName: testTapDevice,
         guestAgentSocketPath: null,
-        infiniServiceSocketPath: null
+        agentSocketPath: null
       }
     } as any)
     mockDb.clearVolatileMachineConfiguration.mockResolvedValue()
@@ -205,7 +205,7 @@ describe('EventHandler Guest-Initiated Shutdown Cleanup', () => {
           qemuPid: testQemuPid,
           tapDeviceName: null,
           guestAgentSocketPath: null,
-          infiniServiceSocketPath: null
+          agentSocketPath: null
         }
       } as any)
       mockQmpClient.emit('SHUTDOWN', { guest: true, reason: 'guest-shutdown' }, { seconds: 0, microseconds: 0 })

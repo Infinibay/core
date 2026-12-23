@@ -75,6 +75,7 @@ import {
 } from '../types/lifecycle.types'
 import { FirewallRuleInput, FirewallDefaultAction } from '../types/firewall.types'
 import { PrismaAdapterError, PrismaAdapterErrorCode, isPrismaAdapterError } from '../types/db.types'
+import { getCoreEnv, isDisableSandboxEnv } from '../config/systemPaths'
 import {
   pidBelongsToVM as sharedPidBelongsToVM,
   forceKillProcess as sharedForceKillProcess,
@@ -124,6 +125,10 @@ interface CleanupResources {
   guestAgentSocketPath?: string
   /** Path to infini service socket for cleanup */
   infiniServiceSocketPath?: string
+  /** Path to per-VM Helios ivshmem tmpfs file for cleanup */
+  heliosShmPath?: string
+  /** VM ID registered with helios-host control API (:9454) for teardown */
+  heliosRegisteredVmId?: string
 }
 
 /**
@@ -169,10 +174,10 @@ export class VMLifecycle {
     this.eventHandler = eventHandler
     this.eventManager = eventManager
 
-    // Configure directories
-    this.diskDir = options?.diskDir ?? DEFAULT_DISK_DIR
-    this.qmpSocketDir = options?.qmpSocketDir ?? DEFAULT_QMP_SOCKET_DIR
-    this.pidfileDir = options?.pidfileDir ?? DEFAULT_PIDFILE_DIR
+    // Configure directories (canonical INFINIBAY_CORE_* env vars with legacy INFINIZATION_* fallback)
+    this.diskDir = options?.diskDir ?? getCoreEnv('INFINIBAY_CORE_DISK_DIR', 'INFINIZATION_DISK_DIR') ?? DEFAULT_DISK_DIR
+    this.qmpSocketDir = options?.qmpSocketDir ?? getCoreEnv('INFINIBAY_CORE_SOCKET_DIR', 'INFINIZATION_SOCKET_DIR') ?? DEFAULT_QMP_SOCKET_DIR
+    this.pidfileDir = options?.pidfileDir ?? getCoreEnv('INFINIBAY_CORE_PID_DIR', 'INFINIZATION_PID_DIR') ?? DEFAULT_PIDFILE_DIR
 
     // Initialize service instances
     this.validator = new VmConfigValidator(
@@ -264,11 +269,12 @@ export class VMLifecycle {
         'guest agent socket path'
       )
       : undefined
-    const validatedInfiniServiceSocketPath = config.infiniServiceSocketPath
+    const requestedAgentSocketPath = config.agentSocketPath ?? config.infiniServiceSocketPath
+    const validatedInfiniServiceSocketPath = requestedAgentSocketPath
       ? this.validator.assertConfinedPath(
         this.qmpSocketDir,
-        config.infiniServiceSocketPath,
-        'InfiniService socket path'
+        requestedAgentSocketPath,
+        'Infinibay Agent socket path'
       )
       : undefined
 
@@ -538,6 +544,25 @@ export class VMLifecycle {
           const validatedDisplayPort = this.validator.validateDisplayPort(config.displayPort)
           const effectiveDisplayPort = await this.findAvailableDisplayPort(validatedDisplayPort)
 
+          const wantsSharedGpuForCreate = config.displayType === 'infinigpu' || config.gpuMode === 'shared'
+          let heliosConfig: { shmPath: string; sizeMB: number; vsockCid: number } | undefined
+          if (wantsSharedGpuForCreate && this.isHeliosEnabled()) {
+            heliosConfig = this.resolveHeliosConfig(vmId, {
+              ramGB: config.ramGB,
+              overrideSizeMB: config.heliosShmSizeMB
+            })
+            this.prepareHeliosShmFile(heliosConfig.shmPath, heliosConfig.sizeMB)
+            resources.heliosShmPath = heliosConfig.shmPath
+            await this.registerVmWithHeliosHost(
+              vmId,
+              config.internalName,
+              heliosConfig.shmPath,
+              heliosConfig.sizeMB,
+              heliosConfig.vsockCid
+            )
+            resources.heliosRegisteredVmId = vmId
+          }
+
           const qemuConfig = {
             machineType: effectiveMachineType,
             cpuModel: effectiveCpuModel,
@@ -561,7 +586,8 @@ export class VMLifecycle {
             disableSandbox: config.disableSandbox,
             sharedFolder: config.sharedFolder,
             clientSharedFolder: config.clientSharedFolder,
-            usbRedirSockets: config.usbRedirSockets
+            usbRedirSockets: config.usbRedirSockets,
+            helios: heliosConfig
           }
 
           const commandBuilder = this.buildQemuCommand(
@@ -669,7 +695,7 @@ export class VMLifecycle {
         // Store advanced device configuration
         tpmSocketPath: config.tpmSocketPath ?? null,
         guestAgentSocketPath: validatedGuestAgentSocketPath ?? null,
-        infiniServiceSocketPath: validatedInfiniServiceSocketPath ?? null,
+        agentSocketPath: validatedInfiniServiceSocketPath ?? null,
         virtioDriversIso: config.virtioDriversIso ?? null,
         enableAudio: config.enableAudio ?? false,
         enableUsbTablet: config.enableUsbTablet ?? config.os.toLowerCase().includes('windows')
@@ -1063,24 +1089,24 @@ export class VMLifecycle {
         )
         : undefined
 
-      // 5c. Ensure InfiniService socket path exists (generate if not in database)
-      // This handles VMs created before the InfiniService socket feature was added,
+      // 5c. Ensure Infinibay Agent socket path exists (generate if not in database)
+      // This handles VMs created before the agent socket feature was added,
       // or VMs where the socket path was cleared by the migration script.
-      let infiniServiceSocketPath = vmConfig.configuration?.infiniServiceSocketPath
+      let infiniServiceSocketPath = vmConfig.configuration?.agentSocketPath ?? vmConfig.configuration?.infiniServiceSocketPath
       if (!infiniServiceSocketPath) {
         infiniServiceSocketPath = this.validator.assertConfinedPath(
           this.qmpSocketDir,
           path.join(this.qmpSocketDir, `${vmId}.socket`),
-          'InfiniService socket path'
+          'Infinibay Agent socket path'
         )
-        this.debug.log('info', `Generated InfiniService socket path for VM ${vmId}: ${infiniServiceSocketPath}`)
+        this.debug.log('info', `Generated Infinibay Agent socket path for VM ${vmId}: ${infiniServiceSocketPath}`)
         // Persist the generated path so future restarts use the same path
-        await this.prisma.updateMachineConfiguration(vmId, { infiniServiceSocketPath })
+        await this.prisma.updateMachineConfiguration(vmId, { agentSocketPath: infiniServiceSocketPath })
       } else {
         infiniServiceSocketPath = this.validator.assertConfinedPath(
           this.qmpSocketDir,
           infiniServiceSocketPath,
-          'InfiniService socket path'
+          'Infinibay Agent socket path'
         )
       }
       resources.infiniServiceSocketPath = infiniServiceSocketPath
@@ -1300,12 +1326,34 @@ export class VMLifecycle {
         // dev stack's `restartVM` relaunched QEMU sandboxed and died with SIGSYS
         // even though power-on (startVM) threaded the opt-out. Default keeps
         // seccomp ON — buildQemuCommand enables it unless disabled here.
-        disableSandbox: config?.disableSandbox === true || process.env.INFINIZATION_DISABLE_SANDBOX === '1'
+        disableSandbox: config?.disableSandbox === true || isDisableSandboxEnv()
           ? true
           : undefined,
         sharedFolder: config?.sharedFolder,
         clientSharedFolder: config?.clientSharedFolder,
-        usbRedirSockets: config?.usbRedirSockets
+        usbRedirSockets: config?.usbRedirSockets,
+        helios: undefined as { shmPath: string; sizeMB: number; vsockCid: number } | undefined
+      }
+
+      // 13b. Prepare Helios ivshmem backing file & register VM with helios-host (:9454)
+      // when INFINIGPU_HELIOS_ENABLED=true (applies to both Linux and Windows shared-GPU VMs).
+      const wantsSharedGpuForStart = createConfig.displayType === 'infinigpu' || createConfig.gpuMode === 'shared'
+      if (wantsSharedGpuForStart && this.isHeliosEnabled()) {
+        const heliosCfg = this.resolveHeliosConfig(vmId, {
+          ramGB: createConfig.ramGB,
+          overrideSizeMB: createConfig.heliosShmSizeMB
+        })
+        this.prepareHeliosShmFile(heliosCfg.shmPath, heliosCfg.sizeMB)
+        resources.heliosShmPath = heliosCfg.shmPath
+        await this.registerVmWithHeliosHost(
+          vmId,
+          vmConfig.internalName,
+          heliosCfg.shmPath,
+          heliosCfg.sizeMB,
+          heliosCfg.vsockCid
+        )
+        resources.heliosRegisteredVmId = vmId
+        qemuBuildConfig.helios = heliosCfg
       }
 
       // 14. Create and start QEMU process. Serialize the port re-probe + spawn
@@ -1776,6 +1824,12 @@ export class VMLifecycle {
         await this.nftables.detachJumpRules(vmId)
       } catch (fwError) {
         this.debug.log('warn', `Failed to detach firewall jump rules: ${fwError instanceof Error ? fwError.message : String(fwError)}`)
+      }
+
+      // Deregister VM from helios-host and reclaim per-VM /dev/shm/helios/<vmId>.shm
+      const heliosShmCandidate = this.resolveHeliosConfig(vmId).shmPath
+      if (this.isHeliosEnabled() || fs.existsSync(heliosShmCandidate)) {
+        await this.deregisterVmFromHeliosHost(vmId, heliosShmCandidate)
       }
 
       // Cleanup empty cgroup scopes if CPU pinning was used
@@ -2572,6 +2626,8 @@ export class VMLifecycle {
       clientSharedFolder?: { hostPath: string; mountTag: string } | null
       /** Optional Unix socket paths for QEMU usb-redir channels. */
       usbRedirSockets?: string[] | null
+      /** Optional pre-prepared Helios ivshmem + vsock parameters. */
+      helios?: { shmPath: string; sizeMB: number; vsockCid: number } | null
     }
   ): QemuCommandBuilder {
     const builder = new QemuCommandBuilder()
@@ -2579,7 +2635,7 @@ export class VMLifecycle {
     // Defense-in-depth: enable the QEMU seccomp sandbox by default so a guest that
     // compromises QEMU cannot trivially pivot to the (root) host. Opt-out via
     // qemuConfig.disableSandbox for the rare device that genuinely needs spawn.
-    const envDisableSandbox = process.env.INFINIZATION_DISABLE_SANDBOX === 'true'
+    const envDisableSandbox = isDisableSandboxEnv()
     if (qemuConfig?.disableSandbox !== true && !envDisableSandbox) {
       builder.enableSeccompSandbox()
     }
@@ -2599,8 +2655,18 @@ export class VMLifecycle {
       qemuConfig?.networkQueues
     )
 
+    const isWindowsGuest = config.os.toLowerCase().includes('windows')
+    const wantsSharedGpu = config.displayType === 'infinigpu' || config.gpuMode === 'shared'
+    // Helios applies equally to BOTH Linux and Windows shared-GPU VMs (no Venus/virglrenderer).
+    const useHelios = wantsSharedGpu && this.isHeliosEnabled()
+    // Windows guests have no Vulkan Venus guest driver (viogpudo.sys is 2D-only);
+    // enabling venus=on,blob=on,hostmem=4096M on Windows wastes a 4 GiB PCI BAR
+    // and can hang/crash QEMU's main loop when viogpudo resets the display during
+    // Windows 11 specialize. Keep Venus for non-Helios Linux guests only.
     const useVenusSharedMem =
-      (config.displayType === 'infinigpu' || config.gpuMode === 'shared') &&
+      !useHelios &&
+      !isWindowsGuest &&
+      wantsSharedGpu &&
       (config.gpuEnableVenus === true || process.env.INFINIGPU_VENUS_ENABLED === 'true')
 
     // Base configuration
@@ -2612,7 +2678,6 @@ export class VMLifecycle {
     } else {
       builder.setMachine(effectiveMachineType)
     }
-    const isWindowsGuest = config.os.toLowerCase().includes('windows')
     const cpuFeatures: string[] = []
     if (effectiveCpuModel === 'host') {
       cpuFeatures.push('host-cache-info=on')
@@ -2711,9 +2776,9 @@ export class VMLifecycle {
     }
 
     let usingDbusDisplay = false
-    if (config.displayType === 'infinigpu' || config.gpuMode === 'shared') {
+    if (wantsSharedGpu) {
       const infiniGpuProvider = new InfiniGpuDisplayProvider()
-      const wantDbus = process.env.INFINIGPU_DBUS_DISPLAY === 'true' && Boolean(config.gpuRenderNode)
+      const wantDbus = process.env.INFINIGPU_DBUS_DISPLAY === 'true' && (useHelios || Boolean(config.gpuRenderNode))
       let dbusSockPath: string | undefined
       if (wantDbus) {
         try {
@@ -2741,7 +2806,7 @@ export class VMLifecycle {
             '  </policy>',
             '</busconfig>'
           ].join('\n'), { mode: 0o644 })
-          // Start a lightweight per-VM session dbus-daemon for QEMU -display dbus,gl=on
+          // Start a lightweight per-VM session dbus-daemon for QEMU -display dbus
           const dbusPidBuf = execFileSync('dbus-daemon', [
             `--config-file=${dbusConfPath}`,
             `--address=unix:path=${dbusSockPath}`,
@@ -2749,8 +2814,7 @@ export class VMLifecycle {
             '--print-pid'
           ], { stdio: ['ignore', 'pipe', 'pipe'] })
           // Restore SCHED_OTHER on dbus-daemon if inherited SCHED_IDLE from node
-          // (e.g. ananicy-cpp BG_CPUIO), since every UpdateDMABUF crosses it while
-          // QEMU holds graphic_hw_gl_block. Best-effort; requires CAP_SYS_NICE.
+          // (e.g. ananicy-cpp BG_CPUIO). Best-effort; requires CAP_SYS_NICE.
           if (process.platform === 'linux') {
             const dbusPid = Number.parseInt(dbusPidBuf?.toString('utf8').trim() ?? '', 10)
             if (Number.isInteger(dbusPid) && dbusPid > 0) {
@@ -2765,29 +2829,51 @@ export class VMLifecycle {
         } catch (dbusErr) {
           const stderr = (dbusErr as { stderr?: Buffer | string })?.stderr?.toString().trim()
           const detail = stderr ? `${String(dbusErr)} | stderr: ${stderr}` : String(dbusErr)
-          this.debug.log('warn', `Failed to start per-VM dbus-daemon (${detail}); falling back to egl-headless + VNC`)
+          this.debug.log('warn', `Failed to start per-VM dbus-daemon (${detail}); falling back to VNC`)
           dbusSockPath = undefined
           usingDbusDisplay = false
         }
       }
       const enableAudioForDisplay = config.enableAudio ?? qemuConfig?.enableAudio ?? false
-      const displayResult = infiniGpuProvider.buildDisplayArgs({
-        port: effectiveDisplayPort,
-        addr: effectiveDisplayAddr,
-        hasPassword: hasDisplayPassword,
-        enableAgent: !hasGuestAgent,
-        renderNode: config.gpuRenderNode,
-        enableVenus: useVenusSharedMem,
-        displayBackend: usingDbusDisplay ? 'dbus' : 'egl-headless',
-        dbusAddr: dbusSockPath,
-        audioDev: usingDbusDisplay && enableAudioForDisplay ? 'audio0' : undefined
-      })
-      builder.applyDisplayProviderResult(displayResult)
-      if (displayResult.fellBackToSpice) {
-        usingDbusDisplay = false
-        this.debug.log('warn', `InfiniGPU display fell back to SPICE for VM ${config.vmId}: ${displayResult.fallbackReason}`)
+      if (useHelios) {
+        // Helios mode: lightweight 2D boot/console display (virtio-vga + gl=off, zero Venus/virglrenderer)
+        // paired with ivshmem-plain BAR2 + optional vhost-vsock-pci for both Linux and Windows guests.
+        const heliosCfg = qemuConfig?.helios ?? this.resolveHeliosConfig(config.vmId, {
+          ramGB: config.ramGB,
+          overrideSizeMB: config.heliosShmSizeMB
+        })
+        const vncDisplay = Math.max(100, (effectiveDisplayPort - 5900) + 100)
+        builder.addHeliosDisplay({
+          displayBackend: usingDbusDisplay && dbusSockPath ? 'dbus' : 'vnc',
+          dbusAddr: dbusSockPath,
+          audioDev: usingDbusDisplay && enableAudioForDisplay ? 'audio0' : undefined,
+          vncDisplay
+        })
+        builder.addHeliosIvshmem(heliosCfg.shmPath, heliosCfg.sizeMB)
+        builder.addHeliosVsock(heliosCfg.vsockCid)
+        this.debug.log(
+          'info',
+          `Helios GPU configured for VM ${config.vmId} (os=${config.os}, shm=${heliosCfg.shmPath}, sizeMB=${heliosCfg.sizeMB}, vsockCid=${heliosCfg.vsockCid}, display=${usingDbusDisplay ? 'dbus(gl=off)' : 'vnc'})`
+        )
       } else {
-        this.debug.log(`InfiniGPU display configured with renderNode=${displayResult.renderNode}, backend=${usingDbusDisplay ? 'dbus(gl=on)' : 'egl-headless'}, venus=${useVenusSharedMem}`)
+        const displayResult = infiniGpuProvider.buildDisplayArgs({
+          port: effectiveDisplayPort,
+          addr: effectiveDisplayAddr,
+          hasPassword: hasDisplayPassword,
+          enableAgent: !hasGuestAgent,
+          renderNode: config.gpuRenderNode,
+          enableVenus: useVenusSharedMem,
+          displayBackend: usingDbusDisplay ? 'dbus' : 'egl-headless',
+          dbusAddr: dbusSockPath,
+          audioDev: usingDbusDisplay && enableAudioForDisplay ? 'audio0' : undefined
+        })
+        builder.applyDisplayProviderResult(displayResult)
+        if (displayResult.fellBackToSpice) {
+          usingDbusDisplay = false
+          this.debug.log('warn', `InfiniGPU display fell back to SPICE for VM ${config.vmId}: ${displayResult.fallbackReason}`)
+        } else {
+          this.debug.log(`InfiniGPU display configured with renderNode=${displayResult.renderNode}, backend=${usingDbusDisplay ? 'dbus(gl=on)' : 'egl-headless'}, venus=${useVenusSharedMem}`)
+        }
       }
     } else if (config.displayType === 'spice') {
       const spiceProvider = new SpiceDisplayProvider()
@@ -2881,8 +2967,8 @@ export class VMLifecycle {
       this.debug.log('info', `Guest Agent channel enabled: ${guestAgentSocketPath}`)
     }
 
-    // InfiniService custom channel
-    const infiniServiceSocketPath = config.infiniServiceSocketPath ?? qemuConfig?.infiniServiceSocketPath
+    // Infinibay Agent custom channel
+    const infiniServiceSocketPath = config.agentSocketPath ?? config.infiniServiceSocketPath ?? qemuConfig?.infiniServiceSocketPath
     if (infiniServiceSocketPath) {
       builder.addInfiniServiceChannel(infiniServiceSocketPath)
       this.debug.log('info', `InfiniService channel enabled: ${infiniServiceSocketPath}`)
@@ -3362,10 +3448,161 @@ export class VMLifecycle {
       this.safeUnlinkSocketOrFile(resources.installationIsoPath, 'installation ISO')
     }
 
+    // Deregister from helios-host and remove per-VM Helios SHM backing file
+    if (resources.heliosRegisteredVmId) {
+      await this.deregisterVmFromHeliosHost(resources.heliosRegisteredVmId, resources.heliosShmPath)
+    } else if (resources.heliosShmPath) {
+      this.safeUnlinkSocketOrFile(resources.heliosShmPath, 'Helios SHM file')
+    }
+
     // Note: We don't delete the disk image on failure as it might contain user data
     // The disk cleanup is left to explicit user action
 
     this.debug.log('Cleanup completed')
+  }
+
+  /**
+   * Returns true when Helios paravirtualized GPU mode is enabled via environment.
+   */
+  private isHeliosEnabled (): boolean {
+    return process.env.INFINIGPU_HELIOS_ENABLED === 'true'
+  }
+
+  /**
+   * Deterministically maps a VM identifier to a valid AF_VSOCK guest CID in [100, 65000].
+   */
+  private deriveHeliosVsockCid (vmId: string): number {
+    let hash = 2166136261
+    for (let i = 0; i < vmId.length; i++) {
+      hash ^= vmId.charCodeAt(i)
+      hash = Math.imul(hash, 16777619)
+    }
+    return 100 + ((hash >>> 0) % 64900)
+  }
+
+  /**
+   * Computes validated per-VM Helios SHM path, power-of-two size in MiB, and guest vsock CID.
+   *
+   * Size precedence:
+   * 1. Explicit per-VM `options.overrideSizeMB` (power of two in `[64, 4096]`)
+   * 2. Explicit `HELIOS_SHM_SIZE_MB` env var (when set to a power of two in `[64, 4096]`; empty or `"auto"` falls through)
+   * 3. VM-RAM-scaled default via {@link computeDefaultHeliosShmSizeMB}:
+   *    `2048 MiB` for `>= 16 GiB` RAM, `1024 MiB` for `>= 8 GiB` RAM,
+   *    `512 MiB` for `>= 4 GiB` RAM, `256 MiB` below `4 GiB`.
+   */
+  private resolveHeliosConfig (
+    vmId: string,
+    options?: { ramGB?: number; overrideSizeMB?: number }
+  ): { shmPath: string; sizeMB: number; vsockCid: number } {
+    const shmDir = (process.env.HELIOS_SHM_DIR ?? '/dev/shm/helios').replace(/\/+$/, '')
+    const safeVmName = path.basename(vmId).replace(/[^a-zA-Z0-9._-]/g, '_')
+    const shmPath = path.join(shmDir, `${safeVmName}.shm`)
+    const sizeMB = resolveHeliosShmSizeMB(options?.ramGB, options?.overrideSizeMB)
+    return {
+      shmPath,
+      sizeMB,
+      vsockCid: this.deriveHeliosVsockCid(vmId)
+    }
+  }
+
+  /**
+   * Pre-creates and sizes `/dev/shm/helios/<vmId>.shm` (mode 0600, O_NOFOLLOW) before QEMU starts.
+   */
+  private prepareHeliosShmFile (shmPath: string, sizeMB: number): void {
+    fs.mkdirSync(path.dirname(shmPath), { recursive: true, mode: 0o750 })
+    const flags = fs.constants.O_RDWR | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0)
+    const fd = fs.openSync(shmPath, flags, 0o600)
+    try {
+      fs.ftruncateSync(fd, sizeMB * 1024 * 1024)
+    } finally {
+      fs.closeSync(fd)
+    }
+  }
+
+  /**
+   * Best-effort registration of a VM with `helios-host`'s loopback control API (`:9454`).
+   */
+  private async registerVmWithHeliosHost (
+    vmId: string,
+    internalName: string,
+    shmPath: string,
+    sizeMB: number,
+    vsockCid: number
+  ): Promise<void> {
+    const baseUrl = (process.env.HELIOS_HOST_HTTP_URL ?? 'http://127.0.0.1:9454').replace(/\/+$/, '')
+    const url = `${baseUrl}/v1/vms/${encodeURIComponent(vmId)}/register`
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 2000)
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      const secret = process.env.HELIOS_SECRET ?? process.env.TOKENKEY
+      if (secret) {
+        headers['X-Helios-Secret'] = secret
+      }
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({
+          vm_id: vmId,
+          internal_name: internalName,
+          shm_path: shmPath,
+          shm_size_mib: sizeMB,
+          shm_size_bytes: sizeMB * 1024 * 1024,
+          vsock_cid: vsockCid,
+          gpu_index: 0,
+          vram_soft_mb: 2048,
+          vram_hard_mb: 8192,
+          vram_min_mb: 2048,
+          vram_max_mb: 8192,
+          queues: 12,
+          service_class: 'interactive'
+        })
+      })
+      if (!resp.ok) {
+        this.debug.log('warn', `helios-host registration returned HTTP ${resp.status} for VM ${vmId} (${url})`)
+      } else {
+        this.debug.log('info', `Registered VM ${vmId} with helios-host at ${url} (shm=${shmPath}, cid=${vsockCid})`)
+      }
+    } catch (error) {
+      this.debug.log('warn', `Failed to register VM ${vmId} with helios-host (${url}): ${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /**
+   * Best-effort deregistration of a VM from `helios-host` (`DELETE /v1/vms/<vmId>`) and tmpfs cleanup.
+   */
+  private async deregisterVmFromHeliosHost (vmId: string, shmPath?: string): Promise<void> {
+    const baseUrl = (process.env.HELIOS_HOST_HTTP_URL ?? 'http://127.0.0.1:9454').replace(/\/+$/, '')
+    const url = `${baseUrl}/v1/vms/${encodeURIComponent(vmId)}`
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 2000)
+    try {
+      const headers: Record<string, string> = {}
+      const secret = process.env.HELIOS_SECRET ?? process.env.TOKENKEY
+      if (secret) {
+        headers['X-Helios-Secret'] = secret
+      }
+      const resp = await fetch(url, {
+        method: 'DELETE',
+        headers,
+        signal: controller.signal
+      })
+      if (!resp.ok && resp.status !== 404) {
+        this.debug.log('warn', `helios-host deregistration returned HTTP ${resp.status} for VM ${vmId} (${url})`)
+      } else {
+        this.debug.log('info', `Deregistered VM ${vmId} from helios-host (${url})`)
+      }
+    } catch (error) {
+      this.debug.log('warn', `Failed to deregister VM ${vmId} from helios-host (${url}): ${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      clearTimeout(timer)
+    }
+
+    const effectiveShm = shmPath ?? this.resolveHeliosConfig(vmId).shmPath
+    this.safeUnlinkSocketOrFile(effectiveShm, 'Helios SHM file')
   }
 
   /**
@@ -3495,4 +3732,60 @@ export class VMLifecycle {
       vmId
     )
   }
+}
+
+/**
+ * Validates that a Helios ivshmem BAR2 size (in MiB) is a power of two in `[64, 4096]`.
+ */
+export function isValidHeliosShmSizeMB (sizeMB: number): boolean {
+  return (
+    Number.isInteger(sizeMB) &&
+    sizeMB >= 64 &&
+    sizeMB <= 4096 &&
+    (sizeMB & (sizeMB - 1)) === 0
+  )
+}
+
+/**
+ * Computes the default Helios ivshmem BAR2 size in MiB scaled by VM RAM.
+ *
+ * `helios-host` pins `COHERENT_SHM` super-slabs lazily on demand, so larger BAR2 windows
+ * incur near-zero idle RAM overhead while keeping DX12 Ultimate / Vulkan RT workloads
+ * (such as 3DMark Speed Way and Solar Bay) 100% zero-copy in `COHERENT_SHM`:
+ * - `>= 16 GiB` VM RAM -> `2048 MiB` (`15 × 128 MiB = 1,920 MiB` coherent heap)
+ * - `>= 8 GiB` VM RAM  -> `1024 MiB` (`7 × 128 MiB = 896 MiB` coherent heap)
+ * - `>= 4 GiB` VM RAM  -> `512 MiB`
+ * - `< 4 GiB` or unknown -> `256 MiB`
+ */
+export function computeDefaultHeliosShmSizeMB (ramGB?: number): number {
+  if (typeof ramGB === 'number' && Number.isFinite(ramGB)) {
+    if (ramGB >= 16) return 2048
+    if (ramGB >= 8) return 1024
+    if (ramGB >= 4) return 512
+  }
+  return 256
+}
+
+/**
+ * Resolves the effective Helios ivshmem BAR2 size in MiB:
+ * 1. Explicit per-VM `overrideSizeMB` (if valid power of two in `[64, 4096]`)
+ * 2. Explicit `HELIOS_SHM_SIZE_MB` env var (if set and not `"auto"` and valid power of two in `[64, 4096]`)
+ * 3. VM-RAM-scaled default via {@link computeDefaultHeliosShmSizeMB}
+ */
+export function resolveHeliosShmSizeMB (
+  ramGB?: number,
+  overrideSizeMB?: number,
+  envValue: string | undefined = process.env.HELIOS_SHM_SIZE_MB
+): number {
+  if (overrideSizeMB !== undefined && isValidHeliosShmSizeMB(overrideSizeMB)) {
+    return overrideSizeMB
+  }
+  const trimmedEnv = envValue?.trim()
+  if (trimmedEnv && trimmedEnv.toLowerCase() !== 'auto') {
+    const parsedEnv = Number(trimmedEnv)
+    if (isValidHeliosShmSizeMB(parsedEnv)) {
+      return parsedEnv
+    }
+  }
+  return computeDefaultHeliosShmSizeMB(ramGB)
 }

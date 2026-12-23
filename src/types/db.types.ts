@@ -148,7 +148,9 @@ export interface MachineConfigUpdate {
   tpmSocketPath?: string | null
   /** Path to QEMU Guest Agent socket */
   guestAgentSocketPath?: string | null
-  /** Path to InfiniService channel socket */
+  /** Path to Infinibay Agent channel socket (canonical) */
+  agentSocketPath?: string | null
+  /** @deprecated Use `agentSocketPath` instead */
   infiniServiceSocketPath?: string | null
   /** Path to VirtIO drivers ISO */
   virtioDriversIso?: string | null
@@ -285,8 +287,10 @@ export interface ExtendedMachineConfigurationRecord extends MachineConfiguration
   tpmSocketPath: string | null
   /** Path to QEMU Guest Agent socket */
   guestAgentSocketPath: string | null
-  /** Path to InfiniService channel socket */
-  infiniServiceSocketPath: string | null
+  /** Path to Infinibay Agent channel socket (canonical) */
+  agentSocketPath: string | null
+  /** @deprecated Alias for `agentSocketPath` */
+  infiniServiceSocketPath?: string | null
   /** Path to VirtIO drivers ISO */
   virtioDriversIso: string | null
   /** Enable Intel HDA audio device */
@@ -329,10 +333,10 @@ export interface VMConfigRecord extends MachineRecord {
 // =============================================================================
 
 /** Default path prefix for VM disk images */
-export const DEFAULT_DISK_PATH_PREFIX = '/var/lib/infinization/disks'
+export const DEFAULT_DISK_PATH_PREFIX = '/var/lib/infinibay/disks'
 
 /** Default path prefix for QMP Unix sockets */
-export const DEFAULT_QMP_SOCKET_PATH_PREFIX = '/var/run/infinization'
+export const DEFAULT_QMP_SOCKET_PATH_PREFIX = '/var/lib/infinibay/sockets'
 
 /** Default disk image format */
 export const DEFAULT_DISK_FORMAT = 'qcow2'

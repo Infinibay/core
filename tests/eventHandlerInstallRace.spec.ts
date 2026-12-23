@@ -69,7 +69,7 @@ function makeDb (): jest.Mocked<DatabaseAdapter> {
           qemuPid: testQemuPid,
           tapDeviceName: testTapDevice,
           guestAgentSocketPath: null,
-          infiniServiceSocketPath: null
+          agentSocketPath: null
         }
       }
     ]),
@@ -86,7 +86,7 @@ function makeDb (): jest.Mocked<DatabaseAdapter> {
         qemuPid: testQemuPid,
         tapDeviceName: testTapDevice,
         guestAgentSocketPath: null,
-        infiniServiceSocketPath: null
+        agentSocketPath: null
       }
     }),
     clearMachineConfiguration: jest.fn().mockResolvedValue(undefined),

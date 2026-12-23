@@ -77,6 +77,7 @@ import {
 } from '../types/lifecycle.types'
 import { DEFAULT_HEALTH_CHECK_INTERVAL, ReconcileSummary } from '../types/sync.types'
 import { QMPBlockInfo } from '../types/qmp.types'
+import { getCoreEnv } from '../config/systemPaths'
 
 /**
  * Infinization is the main public API for VM management.
@@ -124,10 +125,10 @@ export class Infinization {
     this.config = config
     this.eventManager = config.eventManager
 
-    // Configure directories
-    this.diskDir = config.diskDir ?? DEFAULT_DISK_DIR
-    this.qmpSocketDir = config.qmpSocketDir ?? DEFAULT_QMP_SOCKET_DIR
-    this.pidfileDir = config.pidfileDir ?? DEFAULT_PIDFILE_DIR
+    // Configure directories (canonical INFINIBAY_CORE_* env vars with legacy INFINIZATION_* fallback)
+    this.diskDir = config.diskDir ?? getCoreEnv('INFINIBAY_CORE_DISK_DIR', 'INFINIZATION_DISK_DIR') ?? DEFAULT_DISK_DIR
+    this.qmpSocketDir = config.qmpSocketDir ?? getCoreEnv('INFINIBAY_CORE_SOCKET_DIR', 'INFINIZATION_SOCKET_DIR') ?? DEFAULT_QMP_SOCKET_DIR
+    this.pidfileDir = config.pidfileDir ?? getCoreEnv('INFINIBAY_CORE_PID_DIR', 'INFINIZATION_PID_DIR') ?? DEFAULT_PIDFILE_DIR
 
     this.debug.log('Infinization instance created')
   }

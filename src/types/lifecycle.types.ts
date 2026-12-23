@@ -155,6 +155,12 @@ export interface VMCreateConfig {
   gpuRenderNode?: string
   /** Enable VirGL Vulkan Venus + blob resources for shared GPU mode (default: false) */
   gpuEnableVenus?: boolean
+  /**
+   * Optional per-VM Helios ivshmem BAR2 size override in MiB (power of two in [64, 4096]).
+   * When omitted (and `HELIOS_SHM_SIZE_MB` is unset or `auto`), scales automatically with VM RAM:
+   * `2048 MiB` (>= 16 GiB RAM), `1024 MiB` (>= 8 GiB RAM), `512 MiB` (>= 4 GiB RAM), `256 MiB` (< 4 GiB RAM).
+   */
+  heliosShmSizeMB?: number
   /** GPU PCI address for passthrough (optional) */
   gpuPciAddress?: string
   /** GPU ROM file path (optional) */
@@ -372,9 +378,14 @@ export interface VMCreateConfig {
    * - User session management
    *
    * **Guest Requirements:**
-   * - InfiniService agent installed in the VM
+   * - Infinibay Agent installed in the VM
    *
-   * @example '/var/run/infinization/infini/vm-abc123.sock'
+   * @example '/var/lib/infinibay/sockets/vm-abc123.socket'
+   */
+  agentSocketPath?: string
+
+  /**
+   * @deprecated Use `agentSocketPath` instead.
    */
   infiniServiceSocketPath?: string
 
@@ -649,13 +660,13 @@ export const DEFAULT_BOOT_TIMEOUT = 60000
 export const DEFAULT_QMP_CONNECT_TIMEOUT = 5000
 
 /** Default directory for QMP sockets */
-export const DEFAULT_QMP_SOCKET_DIR = '/var/run/infinization'
+export const DEFAULT_QMP_SOCKET_DIR = '/var/lib/infinibay/sockets'
 
 /** Default directory for disk images */
-export const DEFAULT_DISK_DIR = '/var/lib/infinization/disks'
+export const DEFAULT_DISK_DIR = '/var/lib/infinibay/disks'
 
 /** Default directory for PID files */
-export const DEFAULT_PIDFILE_DIR = '/var/run/infinization/pids'
+export const DEFAULT_PIDFILE_DIR = '/var/lib/infinibay/pids'
 
 /** Default network model for VMs */
 export const DEFAULT_NETWORK_MODEL = 'virtio-net-pci'
