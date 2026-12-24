@@ -2,6 +2,42 @@
 export { QemuCommandBuilder, QemuCommand, QemuCommandWithPinning } from './core/QemuCommandBuilder'
 export { QemuProcess } from './core/QemuProcess'
 export { QMPClient } from './core/QMPClient'
+export {
+  HyperionSpecBuilder,
+  detectHyperionDiskFormat,
+  QCOW2_MAGIC,
+  type HyperionVmSpec,
+  type HyperionDiskFormat,
+  type HyperionDiskSpec,
+  type HyperionCdromSpec,
+  type HyperionNetworkSpec,
+  type HyperionTpmSpec,
+  type HyperionSerialChannelSpec,
+  type HyperionDisplaySpec,
+  type HyperionAudioSpec,
+  type HyperionShmDeviceSpec,
+  type HyperionVsockSpec,
+  type HyperionBootDevice
+} from './core/HyperionSpecBuilder'
+export { HyperionProcess } from './core/HyperionProcess'
+export {
+  HyperionCtlClient,
+  type HyperionFramebufferInfo,
+  type HyperionShmInfo,
+  type HyperionShmDeviceInfo,
+  type HyperionHelloInfo
+} from './core/HyperionCtlClient'
+export {
+  type VMControlClient,
+  type VMProcessHandle,
+  type HypervisorKind,
+  getHypervisorKind
+} from './core/HypervisorBackend'
+export {
+  getHyperionBinary,
+  getHyperionFbDir,
+  getHyperionRunDir
+} from './config/systemPaths'
 export { VMLifecycle } from './core/VMLifecycle'
 export { Infinization } from './core/Infinization'
 

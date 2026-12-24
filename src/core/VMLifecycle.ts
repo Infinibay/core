@@ -36,6 +36,10 @@ import { execFileSync } from 'child_process'
 import { QemuProcess } from './QemuProcess'
 import { QMPClient } from './QMPClient'
 import { QemuCommandBuilder } from './QemuCommandBuilder'
+import { HyperionProcess } from './HyperionProcess'
+import { HyperionCtlClient } from './HyperionCtlClient'
+import { HyperionSpecBuilder } from './HyperionSpecBuilder'
+import type { VMControlClient, VMProcessHandle, HypervisorKind } from './HypervisorBackend'
 import { VmConfigValidator } from './VmConfigValidator'
 import { TapDeviceManager } from '../network/TapDeviceManager'
 import { NftablesService } from '../network/NftablesService'
@@ -75,7 +79,7 @@ import {
 } from '../types/lifecycle.types'
 import { FirewallRuleInput, FirewallDefaultAction } from '../types/firewall.types'
 import { PrismaAdapterError, PrismaAdapterErrorCode, isPrismaAdapterError } from '../types/db.types'
-import { getCoreEnv, isDisableSandboxEnv } from '../config/systemPaths'
+import { getCoreEnv, isDisableSandboxEnv, getHypervisorKind, getHyperionFbDir, getHyperionRunDir } from '../config/systemPaths'
 import {
   pidBelongsToVM as sharedPidBelongsToVM,
   forceKillProcess as sharedForceKillProcess,
@@ -117,8 +121,14 @@ interface CleanupResources {
   diskPaths?: string[]
   qmpSocketPath?: string
   pidFilePath?: string
-  qemuProcess?: QemuProcess
-  qmpClient?: QMPClient
+  qemuProcess?: VMProcessHandle
+  qmpClient?: VMControlClient
+  /** Path to Hyperion JSON spec file for cleanup */
+  hyperionSpecPath?: string
+  /** Path to Hyperion HFB0 shared framebuffer for cleanup */
+  hyperionFbPath?: string
+  /** Path to Hyperion HAU0 shared audio ring for cleanup */
+  hyperionAudioPath?: string
   /** Path to installation ISO for cleanup */
   installationIsoPath?: string
   /** Path to guest agent socket for cleanup */
@@ -143,6 +153,8 @@ export class VMLifecycle {
   private readonly diskDir: string
   private readonly qmpSocketDir: string
   private readonly pidfileDir: string
+  private readonly hypervisorOverride?: HypervisorKind
+  private readonly hyperionRunDir?: string
 
   // Service instances (created per operation)
   private readonly validator: VmConfigValidator
@@ -167,12 +179,16 @@ export class VMLifecycle {
       diskDir?: string
       qmpSocketDir?: string
       pidfileDir?: string
+      hypervisor?: HypervisorKind
+      hyperionRunDir?: string
     }
   ) {
     this.debug = new Debugger('vm-lifecycle')
     this.prisma = prisma
     this.eventHandler = eventHandler
     this.eventManager = eventManager
+    this.hypervisorOverride = options?.hypervisor
+    this.hyperionRunDir = options?.hyperionRunDir
 
     // Configure directories (canonical INFINIBAY_CORE_* env vars with legacy INFINIZATION_* fallback)
     this.diskDir = options?.diskDir ?? getCoreEnv('INFINIBAY_CORE_DISK_DIR', 'INFINIZATION_DISK_DIR') ?? DEFAULT_DISK_DIR
@@ -256,9 +272,23 @@ export class VMLifecycle {
 
     // vmId is the database machine.id, internalName is used for resource naming
     const vmId = config.vmId
+    const hypervisor = this.resolveHypervisor(config.hypervisor)
 
-    // Generate paths using internalName (not vmId) for filesystem resources
-    const paths = this.validator.generatePaths(config.internalName, config.disks.length)
+    // Generate paths using internalName (not vmId) for filesystem resources.
+    // Both QEMU and Hyperion natively support qcow2 (default, including linked
+    // clones & snapshots) and raw disks when explicitly requested per disk.
+    const requestedDiskFormats = config.disks.map((d) => d.format ?? DEFAULT_DISK_FORMAT)
+    const hasNonDefaultDiskFormat = requestedDiskFormats.some((fmt) => fmt !== DEFAULT_DISK_FORMAT)
+    const paths = hasNonDefaultDiskFormat
+      ? this.validator.generatePaths(config.internalName, config.disks.length, requestedDiskFormats)
+      : this.validator.generatePaths(config.internalName, config.disks.length)
+
+    // For Hyperion, place the HyperionCtl socket inside the shared hyperion_run
+    // directory (/run/hyperion/<internalName>.ctl) so both backend and infinigpu-host
+    // can access it across containers without mounting /var/lib/infinibay.
+    if (hypervisor === 'hyperion') {
+      paths.qmpSocketPath = this.resolveHyperionCtlSocketPath(config.internalName)
+    }
 
     // Confine caller-supplied socket paths to qmpSocketDir BEFORE storing in
     // resources or passing to QEMU (prevents arbitrary file deletion on cleanup).
@@ -292,7 +322,7 @@ export class VMLifecycle {
 
     try {
       // 1. Ensure directories exist
-      await this.ensureDirectories()
+      await this.ensureDirectories(hypervisor)
 
       // 1a. Clean up orphan resources if they exist (from previous failed create or crash)
       // This handles cases where a VM with the same internalName was partially created
@@ -355,18 +385,42 @@ export class VMLifecycle {
       for (let i = 0; i < config.disks.length; i++) {
         const diskConfig = config.disks[i]
         const diskPath = paths.diskPaths[i]
+        const targetFormat = diskConfig.format ?? DEFAULT_DISK_FORMAT
+
+        if (targetFormat === 'raw' && diskConfig.backingFile) {
+          if (diskConfig.backingFile.toLowerCase().endsWith('.raw')) {
+            this.debug.log(`Cloning raw disk ${i}: ${diskConfig.backingFile} -> ${diskPath} (reflink CoW)`)
+            try {
+              fs.copyFileSync(diskConfig.backingFile, diskPath, fs.constants.COPYFILE_FICLONE)
+            } catch {
+              await this.qemuImg.convertImage({
+                sourcePath: diskConfig.backingFile,
+                destPath: diskPath,
+                destFormat: 'raw'
+              })
+            }
+          } else {
+            this.debug.log(`Converting backing disk ${i} to raw: ${diskConfig.backingFile} -> ${diskPath}`)
+            await this.qemuImg.convertImage({
+              sourcePath: diskConfig.backingFile,
+              destPath: diskPath,
+              destFormat: 'raw'
+            })
+          }
+          continue
+        }
 
         if (diskConfig.backingFile) {
-          this.debug.log(`Creating disk ${i}: ${diskPath} (thin clone of ${diskConfig.backingFile})`)
+          this.debug.log(`Creating disk ${i}: ${diskPath} (thin ${targetFormat} clone of ${diskConfig.backingFile})`)
         } else {
-          this.debug.log(`Creating disk ${i}: ${diskPath} (${diskConfig.sizeGB}GB)`)
+          this.debug.log(`Creating ${targetFormat} disk ${i}: ${diskPath} (${diskConfig.sizeGB}GB)`)
         }
         await this.qemuImg.createImage({
           path: diskPath,
           sizeGB: diskConfig.sizeGB,
-          format: diskConfig.format ?? DEFAULT_DISK_FORMAT,
-          // Preallocation is ignored for thin clones (can't preallocate on a backing chain).
-          preallocation: diskConfig.backingFile ? undefined : 'metadata',
+          format: targetFormat,
+          // Preallocation is qcow2-only and ignored for thin clones (can't preallocate on a backing chain).
+          preallocation: targetFormat === 'qcow2' && !diskConfig.backingFile ? 'metadata' : undefined,
           backingFile: diskConfig.backingFile
         })
       }
@@ -590,6 +644,33 @@ export class VMLifecycle {
             helios: heliosConfig
           }
 
+          if (hypervisor === 'hyperion') {
+            const specBuilder = this.buildHyperionSpec(
+              config,
+              paths.diskPaths,
+              paths.qmpSocketPath,
+              paths.pidFilePath,
+              tapDevice,
+              macAddress,
+              qemuConfig
+            )
+            if (unattendedInstaller && installationIsoPath) {
+              unattendedInstaller.mountInstallationMedia(specBuilder, installationIsoPath)
+              this.debug.log('Installation media mounted in Hyperion spec')
+            }
+            const builtSpec = specBuilder.buildSpec()
+            resources.hyperionSpecPath = specBuilder.getSpecFilePath() ?? undefined
+            resources.hyperionFbPath = builtSpec.display.fbShmPath
+            resources.hyperionAudioPath = builtSpec.audio.enabled ? builtSpec.audio.shmPath : undefined
+            this.debug.log(`Starting Hyperion process for VM: ${vmId}`)
+            const hyperionProcess = new HyperionProcess(vmId, specBuilder)
+            hyperionProcess.setQmpSocketPath(paths.qmpSocketPath)
+            hyperionProcess.setPidFilePath(paths.pidFilePath)
+            resources.qemuProcess = hyperionProcess
+            await hyperionProcess.start()
+            return { effectiveDisplayPort, qemuProcess: hyperionProcess as VMProcessHandle }
+          }
+
           const commandBuilder = this.buildQemuCommand(
             config,
             paths.diskPaths,
@@ -614,7 +695,7 @@ export class VMLifecycle {
           qemuProcess.setPidFilePath(paths.pidFilePath)
           resources.qemuProcess = qemuProcess
           await qemuProcess.start()
-          return { effectiveDisplayPort, qemuProcess }
+          return { effectiveDisplayPort, qemuProcess: qemuProcess as VMProcessHandle }
         }
       )
 
@@ -644,19 +725,28 @@ export class VMLifecycle {
         }
       }
 
-      // 9. Wait for QMP socket and connect
-      this.debug.log(`Connecting to QMP socket: ${paths.qmpSocketPath}`)
+      // 9. Wait for control socket (QMP or HyperionCtl) and connect
+      this.debug.log(`Connecting to control socket (${hypervisor}): ${paths.qmpSocketPath}`)
       await this.waitForSocket(paths.qmpSocketPath)
-      const qmpClient = new QMPClient(paths.qmpSocketPath, {
-        connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT,
-        reconnect: true,
-        maxReconnectAttempts: 3
-      })
+      const qmpClient: VMControlClient = hypervisor === 'hyperion'
+        ? new HyperionCtlClient(paths.qmpSocketPath, {
+            connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT,
+            reconnect: true,
+            maxReconnectAttempts: 3
+          })
+        : new QMPClient(paths.qmpSocketPath, {
+            connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT,
+            reconnect: true,
+            maxReconnectAttempts: 3
+          })
       resources.qmpClient = qmpClient
       await qmpClient.connect()
 
       // 9a. Deliver the display password over QMP (never on the QEMU command line).
-      await this.applyDisplayPassword(qmpClient, config.displayType, config.displayPassword)
+      // Hyperion streams via HFB0 SHM behind infinigpu-host and does not use SPICE/VNC ticketing.
+      if (hypervisor !== 'hyperion') {
+        await this.applyDisplayPassword(qmpClient, config.displayType, config.displayPassword)
+      }
 
       // 9. Verify VM status via QMP
       const status = await qmpClient.queryStatus()
@@ -1000,11 +1090,14 @@ export class VMLifecycle {
         }
       }
 
-      const qmpSocketPath = this.validator.assertConfinedPath(
-        this.qmpSocketDir,
-        path.join(this.qmpSocketDir, `${vmConfig.internalName}.sock`),
-        'QMP socket path'
-      )
+      const startHypervisor = this.resolveHypervisor()
+      const qmpSocketPath = startHypervisor === 'hyperion'
+        ? this.resolveHyperionCtlSocketPath(vmConfig.internalName)
+        : this.validator.assertConfinedPath(
+            this.qmpSocketDir,
+            path.join(this.qmpSocketDir, `${vmConfig.internalName}.sock`),
+            'QMP socket path'
+          )
       const pidFilePath = this.validator.assertConfinedPath(
         this.pidfileDir,
         path.join(this.pidfileDir, `${vmConfig.internalName}.pid`),
@@ -1112,7 +1205,7 @@ export class VMLifecycle {
       resources.infiniServiceSocketPath = infiniServiceSocketPath
 
       // 6. Ensure directories exist
-      await this.ensureDirectories()
+      await this.ensureDirectories(startHypervisor)
 
       // 7. Verify all disks exist
       for (let i = 0; i < diskPaths.length; i++) {
@@ -1251,9 +1344,11 @@ export class VMLifecycle {
       // Create disk configs for each disk path. During start, disk size is not used for
       // actual operations (disks already exist), but must be positive for type consistency.
       // Use RUNTIME_DISK_SIZE_PLACEHOLDER_GB for all disks as a valid placeholder value.
-      const diskConfigs = diskPaths.map(() => ({
+      const diskConfigs = diskPaths.map((diskPath) => ({
         sizeGB: RUNTIME_DISK_SIZE_PLACEHOLDER_GB,
-        format: 'qcow2' as const,
+        format: diskPath.toLowerCase().endsWith('.hdi')
+          ? ('hdi' as const)
+          : (diskPath.toLowerCase().endsWith('.raw') ? ('raw' as const) : ('qcow2' as const)),
         bus: vmConfig.configuration?.diskBus ?? undefined,
         cache: vmConfig.configuration?.diskCacheMode ?? undefined
       }))
@@ -1356,11 +1451,33 @@ export class VMLifecycle {
         qemuBuildConfig.helios = heliosCfg
       }
 
-      // 14. Create and start QEMU process. Serialize the port re-probe + spawn
-      // through displayPortLock so two concurrent starts cannot both bind the same
-      // SPICE/VNC port; retry on EADDRINUSE with a freshly-allocated port.
-      this.debug.log(`Starting QEMU process for VM: ${vmId}`)
-      const qemuProcess = await displayPortLock.runExclusive(DISPLAY_PORT_LOCK_KEY, async () => {
+      // 13b. Mark DB status as 'starting' BEFORE spawning the hypervisor so HealthMonitor's
+      // orphan-reaper (which skips TRANSIENT_STATUSES) cannot race and kill a freshly-spawned
+      // process during restartMachine() / startVM() before step 18 flips status to 'running'.
+      await this.prisma.updateMachineStatus(vmId, 'starting')
+
+      // 14. Create and start hypervisor process (QEMU or Hyperion). Serialize the port
+      // re-probe + spawn through displayPortLock so two concurrent starts cannot both
+      // bind the same SPICE/VNC port; retry on EADDRINUSE with a freshly-allocated port.
+      this.debug.log(`Starting ${startHypervisor} process for VM: ${vmId}`)
+      const qemuProcess: VMProcessHandle = await displayPortLock.runExclusive(DISPLAY_PORT_LOCK_KEY, async () => {
+        if (startHypervisor === 'hyperion') {
+          const specBuilder = this.buildHyperionSpec(
+            createConfig, diskPaths, qmpSocketPath, pidFilePath, tapDevice, macAddress,
+            qemuBuildConfig
+          )
+          const builtSpec = specBuilder.buildSpec()
+          resources.hyperionSpecPath = specBuilder.getSpecFilePath() ?? undefined
+          resources.hyperionFbPath = builtSpec.display.fbShmPath
+          resources.hyperionAudioPath = builtSpec.audio.enabled ? builtSpec.audio.shmPath : undefined
+          const proc = new HyperionProcess(vmId, specBuilder)
+          proc.setQmpSocketPath(qmpSocketPath)
+          proc.setPidFilePath(pidFilePath)
+          resources.qemuProcess = proc
+          await proc.start()
+          return proc
+        }
+
         const MAX_PORT_ATTEMPTS = 5
         for (let attempt = 1; ; attempt++) {
           // Re-probe under the lock; the earlier pick may have been taken since.
@@ -1417,19 +1534,27 @@ export class VMLifecycle {
         }
       }
 
-      // 15. Wait for QMP socket and connect
-      this.debug.log(`Connecting to QMP socket: ${qmpSocketPath}`)
+      // 15. Wait for control socket (QMP or HyperionCtl) and connect
+      this.debug.log(`Connecting to control socket (${startHypervisor}): ${qmpSocketPath}`)
       await this.waitForSocket(qmpSocketPath)
-      const qmpClient = new QMPClient(qmpSocketPath, {
-        connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT,
-        reconnect: true,
-        maxReconnectAttempts: 3
-      })
+      const qmpClient: VMControlClient = startHypervisor === 'hyperion'
+        ? new HyperionCtlClient(qmpSocketPath, {
+            connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT,
+            reconnect: true,
+            maxReconnectAttempts: 3
+          })
+        : new QMPClient(qmpSocketPath, {
+            connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT,
+            reconnect: true,
+            maxReconnectAttempts: 3
+          })
       resources.qmpClient = qmpClient
       await qmpClient.connect()
 
       // 15a. Deliver the display password over QMP (never on the QEMU command line).
-      await this.applyDisplayPassword(qmpClient, displayProtocol, displayPassword)
+      if (startHypervisor !== 'hyperion') {
+        await this.applyDisplayPassword(qmpClient, displayProtocol, displayPassword)
+      }
 
       // 16. Verify VM status via QMP
       const status = await qmpClient.queryStatus()
@@ -1717,11 +1842,11 @@ export class VMLifecycle {
             }
           } else {
             // No existing connection, create a new one
-            this.debug.log('info', `No existing QMP connection for VM ${vmId}, creating new connection`)
+            this.debug.log('info', `No existing control connection for VM ${vmId}, creating new connection`)
             try {
-              const qmpClient = new QMPClient(qmpSocketPath, {
-                connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT
-              })
+              const qmpClient: VMControlClient = this.resolveHypervisor() === 'hyperion'
+                ? new HyperionCtlClient(qmpSocketPath, { connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT })
+                : new QMPClient(qmpSocketPath, { connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT })
 
               try {
                 await qmpClient.connect()
@@ -1830,6 +1955,26 @@ export class VMLifecycle {
       const heliosShmCandidate = this.resolveHeliosConfig(vmId).shmPath
       if (this.isHeliosEnabled() || fs.existsSync(heliosShmCandidate)) {
         await this.deregisterVmFromHeliosHost(vmId, heliosShmCandidate)
+      }
+
+      // Clean up Hyperion runtime artifacts (spec JSON, ctl socket, + HFB0 framebuffer) if present
+      if (vmConfig.internalName) {
+        const specCandidate = path.join(this.pidfileDir, `${vmConfig.internalName}.spec.json`)
+        if (fs.existsSync(specCandidate)) {
+          this.safeUnlinkSocketOrFile(specCandidate, 'Hyperion spec file')
+        }
+        const ctlCandidate = path.join(this.hyperionRunDir ?? getHyperionRunDir(), `${vmConfig.internalName}.ctl`)
+        if (fs.existsSync(ctlCandidate)) {
+          this.safeUnlinkSocketOrFile(ctlCandidate, 'HyperionCtl socket')
+        }
+      }
+      const fbCandidate = path.join(getHyperionFbDir(), `${vmId}.fb`)
+      if (fs.existsSync(fbCandidate)) {
+        this.safeUnlinkSocketOrFile(fbCandidate, 'Hyperion framebuffer')
+      }
+      const audioCandidate = path.join(getHyperionFbDir(), `${vmId}.audio`)
+      if (fs.existsSync(audioCandidate)) {
+        this.safeUnlinkSocketOrFile(audioCandidate, 'Hyperion audio SHM')
       }
 
       // Cleanup empty cgroup scopes if CPU pinning was used
@@ -2395,20 +2540,37 @@ export class VMLifecycle {
    * close — a transient one when the VM is not attached. A BORROWED client is
    * never disconnected here: it belongs to EventHandler.
    */
+  private resolveHypervisor (override?: HypervisorKind): HypervisorKind {
+    return getHypervisorKind(override ?? this.hypervisorOverride)
+  }
+
+  /**
+   * Resolves and confines Hyperion's control socket path inside `hyperionRunDir`
+   * (defaults to `getHyperionRunDir()`, i.e. `/run/hyperion` shared with `infinigpu-host`).
+   */
+  private resolveHyperionCtlSocketPath (internalName: string): string {
+    const runDir = this.hyperionRunDir ?? getHyperionRunDir()
+    return this.validator.assertConfinedPath(
+      runDir,
+      path.join(runDir, `${internalName}.ctl`),
+      'HyperionCtl socket path'
+    )
+  }
+
   private async withQMPClient<T> (
     vmId: string,
     qmpSocketPath: string,
-    fn: (client: QMPClient) => Promise<T>
+    fn: (client: VMControlClient) => Promise<T>
   ): Promise<T> {
     const borrowed = this.eventHandler.getQMPClient(vmId)
     if (borrowed) {
-      this.debug.log('info', `Reusing existing QMP connection for VM ${vmId}`)
+      this.debug.log('info', `Reusing existing control connection for VM ${vmId}`)
       return await fn(borrowed)
     }
 
-    const client = new QMPClient(qmpSocketPath, {
-      connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT
-    })
+    const client: VMControlClient = this.resolveHypervisor() === 'hyperion'
+      ? new HyperionCtlClient(qmpSocketPath, { connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT })
+      : new QMPClient(qmpSocketPath, { connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT })
     await client.connect()
     try {
       return await fn(client)
@@ -2420,12 +2582,18 @@ export class VMLifecycle {
   /**
    * Ensures required directories exist with restrictive permissions.
    */
-  private async ensureDirectories (): Promise<void> {
+  private async ensureDirectories (hypervisor: HypervisorKind = 'qemu'): Promise<void> {
     const dirConfigs: Array<{ dir: string; mode: number }> = [
       { dir: this.diskDir, mode: 0o750 },
       { dir: this.qmpSocketDir, mode: 0o700 },
       { dir: this.pidfileDir, mode: 0o700 }
     ]
+    if (hypervisor === 'hyperion') {
+      dirConfigs.push(
+        { dir: this.hyperionRunDir ?? getHyperionRunDir(), mode: 0o755 },
+        { dir: getHyperionFbDir(), mode: 0o750 }
+      )
+    }
     for (const { dir, mode } of dirConfigs) {
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true, mode })
@@ -2562,7 +2730,7 @@ export class VMLifecycle {
    * leaving an unreachable or (worse) unintentionally-open console.
    */
   private async applyDisplayPassword (
-    qmpClient: QMPClient,
+    qmpClient: VMControlClient,
     displayType: string,
     password?: string
   ): Promise<void> {
@@ -2703,7 +2871,7 @@ export class VMLifecycle {
     // Disks - build DiskOptions array from config and paths
     const diskOptions = config.disks.map((diskConfig, index) => ({
       path: diskPaths[index],
-      format: (diskConfig.format ?? DEFAULT_DISK_FORMAT) as 'qcow2' | 'raw',
+      format: (diskConfig.format ?? DEFAULT_DISK_FORMAT) as 'hdi' | 'qcow2' | 'raw',
       bus: (diskConfig.bus ?? effectiveDiskBus) as 'virtio' | 'scsi' | 'ide' | 'sata',
       cache: (diskConfig.cache ?? effectiveDiskCacheMode) as 'writeback' | 'writethrough' | 'none' | 'unsafe',
       discard: diskConfig.discard ?? true,
@@ -3093,6 +3261,188 @@ export class VMLifecycle {
   }
 
   /**
+   * Builds a validated Hyperion JSON VM specification + CLI invocation.
+   *
+   * Mirrors `buildQemuCommand()` for Hyperion VMs: supports both native QCOW2
+   * v2/v3 (including backing-file linked clones) and raw disk images, skips
+   * per-VM `dbus-daemon`, exposes `/dev/shm/hyperion/<vmId>.fb` for InfiniGPU,
+   * and wires OVMF, swtpm, Helios SHM/vsock, and virtio-serial channels cleanly.
+   */
+  private buildHyperionSpec (
+    config: VMCreateConfig,
+    diskPaths: string[],
+    ctlSocketPath: string,
+    pidFilePath: string,
+    tapDevice: string,
+    macAddress: string,
+    vmOpts?: {
+      diskCacheMode?: string | null
+      networkQueues?: number | null
+      memoryBalloon?: boolean | null
+      uefiFirmware?: string | null
+      hugepages?: boolean | null
+      tpmSocketPath?: string | null
+      guestAgentSocketPath?: string | null
+      infiniServiceSocketPath?: string | null
+      virtioDriversIso?: string | null
+      enableAudio?: boolean | null
+      enableUsbTablet?: boolean | null
+      enableNumaCtlPinning?: boolean | null
+      cpuPinningStrategy?: 'basic' | 'hybrid' | null
+      helios?: { shmPath: string; sizeMB: number; vsockCid: number } | null
+    }
+  ): HyperionSpecBuilder {
+    if (config.gpuPciAddress) {
+      throw new LifecycleError(
+        LifecycleErrorCode.INVALID_CONFIG,
+        `VFIO PCI passthrough (${config.gpuPciAddress}) is not supported on the Hyperion backend; use INFINIBAY_HYPERVISOR=qemu for VFIO VMs`,
+        config.vmId
+      )
+    }
+
+    if (diskPaths.length !== config.disks.length) {
+      throw new LifecycleError(
+        LifecycleErrorCode.INVALID_CONFIG,
+        `Disk paths count (${diskPaths.length}) does not match disk configs count (${config.disks.length})`,
+        config.vmId,
+        { diskPathsLength: diskPaths.length, disksLength: config.disks.length }
+      )
+    }
+
+    const effectiveDiskCacheMode = this.validator.validateDiskCacheMode(vmOpts?.diskCacheMode)
+    const effectiveNetworkQueues = this.validator.calculateNetworkQueues(
+      config.cpuCores,
+      vmOpts?.networkQueues
+    )
+    const specPath = this.validator.assertConfinedPath(
+      this.pidfileDir,
+      path.join(this.pidfileDir, `${config.internalName}.spec.json`),
+      'Hyperion spec path'
+    )
+
+    const builder = new HyperionSpecBuilder({
+      vmId: config.vmId,
+      name: config.name,
+      internalName: config.internalName,
+      uuid: config.uuid ?? config.internalName,
+      os: config.os,
+      cpuCores: config.cpuCores,
+      ramGB: config.ramGB
+    })
+
+    builder
+      .setControlPaths(ctlSocketPath, pidFilePath, specPath)
+      .setDaemonize(true)
+      .setMemoryBalloon(vmOpts?.memoryBalloon !== false)
+      .setHugepages(this.validator.validateHugepages(vmOpts?.hugepages))
+
+    if (config.cpuPinning && config.cpuPinning.length > 0) {
+      builder.setCpuPinningList(config.cpuPinning)
+    }
+
+    const diskSpecs = config.disks.map((diskConfig, index) => ({
+      path: diskPaths[index],
+      format: (diskConfig.format ?? (diskPaths[index].toLowerCase().endsWith('.hdi') ? 'hdi' : (diskPaths[index].toLowerCase().endsWith('.qcow2') ? 'qcow2' : 'raw'))) as 'hdi' | 'qcow2' | 'raw',
+      cache: diskConfig.cache ?? effectiveDiskCacheMode,
+      discard: diskConfig.discard ?? true,
+      readonly: false
+    }))
+    builder.addDisks(diskSpecs)
+
+    const useVhostNet = fs.existsSync('/dev/vhost-net')
+    builder.setNetwork({
+      tapDevice,
+      macAddress,
+      queues: effectiveNetworkQueues,
+      vhost: useVhostNet
+    })
+
+    const validatedFirmware = this.validator.validateUefiFirmware(vmOpts?.uefiFirmware ?? config.uefiFirmware)
+    if (validatedFirmware) {
+      const uefiVarsPath = this.validator.setupUefiVars(config.vmId, validatedFirmware)
+      builder.setFirmware(validatedFirmware, uefiVarsPath)
+      this.debug.log('info', `Hyperion UEFI firmware enabled: ${validatedFirmware} (vars=${uefiVarsPath ?? 'none'})`)
+    }
+
+    if (config.isoPath) {
+      builder.addCdrom(config.isoPath)
+      builder.setBootOrder(['c'], { once: 'd' })
+    } else {
+      builder.setBootOrder(['c'])
+    }
+
+    const virtioDriversIso = config.virtioDriversIso ?? vmOpts?.virtioDriversIso
+    if (virtioDriversIso && fs.existsSync(virtioDriversIso)) {
+      builder.addSecondCdrom(virtioDriversIso)
+    }
+
+    const tpmSocketPath = config.tpmSocketPath ?? vmOpts?.tpmSocketPath
+    if (tpmSocketPath) {
+      let tpmReady = fs.existsSync(tpmSocketPath) || this.isSocketListening(tpmSocketPath)
+      if (!tpmReady) {
+        tpmReady = this.ensureSwtpmRunning(config.vmId, tpmSocketPath)
+      }
+      if (tpmReady) {
+        builder.setTpm(tpmSocketPath)
+      } else {
+        this.debug.log('warn', `TPM socket not found and swtpm could not be started: ${tpmSocketPath}. Hyperion will fall back to built-in TPM if enabled.`)
+      }
+    }
+
+    const guestAgentSocketPath = config.guestAgentSocketPath ?? vmOpts?.guestAgentSocketPath
+    if (guestAgentSocketPath) {
+      builder.addGuestAgentChannel(guestAgentSocketPath)
+    }
+
+    const infiniServiceSocketPath = config.agentSocketPath ?? config.infiniServiceSocketPath ?? vmOpts?.infiniServiceSocketPath
+    if (infiniServiceSocketPath) {
+      builder.addInfiniServiceChannel(infiniServiceSocketPath)
+    }
+
+    const fbDir = getHyperionFbDir()
+    try {
+      fs.mkdirSync(fbDir, { recursive: true, mode: 0o750 })
+    } catch {
+      /* best effort; Hyperion will also create or fail cleanly */
+    }
+    builder.setDisplay({
+      width: 1920,
+      height: 1080,
+      fbShmPath: path.join(fbDir, `${config.vmId}.fb`)
+    })
+
+    const enableAudio = config.enableAudio ?? vmOpts?.enableAudio ?? true
+    builder
+      .setTablet(config.enableUsbTablet ?? vmOpts?.enableUsbTablet ?? true)
+      .setAudio(enableAudio, enableAudio ? path.join(fbDir, `${config.vmId}.audio`) : undefined)
+
+    const wantsSharedGpu = config.displayType === 'infinigpu' || config.gpuMode === 'shared'
+    if (wantsSharedGpu && this.isHeliosEnabled()) {
+      const heliosCfg = vmOpts?.helios ?? this.resolveHeliosConfig(config.vmId, {
+        ramGB: config.ramGB,
+        overrideSizeMB: config.heliosShmSizeMB
+      })
+      // Translate Infinibay's Helios paravirtualized GPU attachment onto Hyperion's
+      // generic ivshmem PCI BAR2 (`shmDevices`) + `virtio-vsock-pci` (`vsock`) primitives.
+      builder
+        .addShmDevice({
+          id: 'shm0',
+          path: heliosCfg.shmPath,
+          sizeMB: heliosCfg.sizeMB
+        })
+        .setVsock(heliosCfg.vsockCid)
+    }
+
+    const enableNumaCtlPinning = config.enableNumaCtlPinning ?? vmOpts?.enableNumaCtlPinning ?? false
+    if (enableNumaCtlPinning) {
+      const pinningStrategy = config.cpuPinningStrategy ?? vmOpts?.cpuPinningStrategy ?? 'basic'
+      builder.enableCpuPinning(pinningStrategy, config.cpuCores)
+    }
+
+    return builder
+  }
+
+  /**
    * Waits for a socket file to appear
    */
   private async waitForSocket (socketPath: string, timeout: number = 5000): Promise<void> {
@@ -3284,25 +3634,25 @@ export class VMLifecycle {
   private async cleanup (resources: CleanupResources): Promise<void> {
     this.debug.log('Cleaning up resources after failure')
 
-    // Step 1: Disconnect QMP client
+    // Step 1: Disconnect control client
     if (resources.qmpClient) {
       try {
-        this.debug.log('Disconnecting QMP client')
-        await (resources.qmpClient as QMPClient).disconnect()
-        this.debug.log('QMP client disconnected')
+        this.debug.log('Disconnecting control client')
+        await resources.qmpClient.disconnect()
+        this.debug.log('Control client disconnected')
       } catch (error) {
-        this.debug.log('warn', `Failed to disconnect QMP client: ${error instanceof Error ? error.message : String(error)}`)
+        this.debug.log('warn', `Failed to disconnect control client: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
 
-    // Step 2: Force kill QEMU process.
+    // Step 2: Force kill hypervisor process.
     if (resources.qemuProcess) {
       try {
-        this.debug.log('Force killing QEMU process')
-        await (resources.qemuProcess as QemuProcess).forceKill()
-        this.debug.log('QEMU process killed')
+        this.debug.log('Force killing hypervisor process')
+        await resources.qemuProcess.forceKill()
+        this.debug.log('Hypervisor process killed')
       } catch (error) {
-        this.debug.log('warn', `Failed to kill QEMU process: ${error instanceof Error ? error.message : String(error)}`)
+        this.debug.log('warn', `Failed to kill hypervisor process: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
 
@@ -3441,6 +3791,17 @@ export class VMLifecycle {
     // Remove PID file
     if (resources.pidFilePath) {
       this.safeUnlinkSocketOrFile(resources.pidFilePath, 'PID file')
+    }
+
+    // Remove Hyperion spec file & framebuffer SHM (if created)
+    if (resources.hyperionSpecPath) {
+      this.safeUnlinkSocketOrFile(resources.hyperionSpecPath, 'Hyperion spec file')
+    }
+    if (resources.hyperionFbPath) {
+      this.safeUnlinkSocketOrFile(resources.hyperionFbPath, 'Hyperion framebuffer')
+    }
+    if (resources.hyperionAudioPath) {
+      this.safeUnlinkSocketOrFile(resources.hyperionAudioPath, 'Hyperion audio SHM')
     }
 
     // Remove installation ISO (temporary file)

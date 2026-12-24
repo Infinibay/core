@@ -1,5 +1,7 @@
+import * as fs from 'fs'
 import { CommandExecutor } from '@utils/commandExecutor'
 import { Debugger } from '@utils/debug'
+import { getHyperionBinary } from '../config/systemPaths'
 import {
   ImageInfo,
   ImageCheckResult,
@@ -11,8 +13,9 @@ import {
   StorageErrorCode
 } from '../types/storage.types'
 
-/** Strict allowlist for disk image formats passed to qemu-img `-f` / `-O`. */
+/** Strict allowlist for disk image formats passed to qemu-img / hyperion img. */
 const ALLOWED_IMAGE_FORMATS: ReadonlySet<string> = new Set([
+  'hdi',
   'qcow2',
   'raw',
   'vmdk',
@@ -20,6 +23,26 @@ const ALLOWED_IMAGE_FORMATS: ReadonlySet<string> = new Set([
   'vpc',
   'vhdx'
 ])
+
+const HDI_MAGIC = Buffer.from([0x48, 0x44, 0x49, 0x31]) // "HDI1"
+
+function isHdiImagePath (imagePath: string): boolean {
+  if (imagePath.toLowerCase().endsWith('.hdi')) {
+    return true
+  }
+  try {
+    const fd = fs.openSync(imagePath, 'r')
+    try {
+      const hdr = Buffer.alloc(4)
+      const n = fs.readSync(fd, hdr, 0, 4, 0)
+      return n === 4 && hdr.equals(HDI_MAGIC)
+    } finally {
+      fs.closeSync(fd)
+    }
+  } catch {
+    return false
+  }
+}
 
 /** Strict allowlists for qcow2 `-o` sub-options (prevents option-splicing injection). */
 const ALLOWED_PREALLOCATION_MODES: ReadonlySet<string> = new Set([
@@ -83,6 +106,36 @@ export class QemuImgService {
       this.debug.log(`Creating ${format} thin clone: ${path} (backing: ${backingFile})`)
     } else {
       this.debug.log(`Creating ${format} image: ${path} (${sizeGB}GB)`)
+    }
+
+    // Native Linux HDI v1 creation via `hyperion img create <path> hdi <sizeM> [backing]`
+    if (format === 'hdi') {
+      if (!backingFile && (!Number.isFinite(sizeGB) || !Number.isInteger(sizeGB) || sizeGB <= 0)) {
+        throw new StorageError(
+          StorageErrorCode.INVALID_SIZE,
+          `Invalid size: ${sizeGB}GB. Size must be a positive integer.`,
+          path,
+          'hyperion img create'
+        )
+      }
+      const sizeMiB = Math.max(1, Math.trunc((sizeGB || 1) * 1024))
+      const hdiArgs = ['img', 'create', path, 'hdi', `${sizeMiB}M`]
+      if (backingFile) {
+        hdiArgs.push(backingFile)
+      }
+      try {
+        await this.executor.execute(getHyperionBinary(), hdiArgs, { timeoutMs: 0 })
+        this.debug.log(`HDI v1 image created successfully: ${path}`)
+        return
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error)
+        throw new StorageError(
+          StorageErrorCode.COMMAND_FAILED,
+          `Failed to create HDI image ${path}: ${errorMessage}`,
+          path,
+          'hyperion img create'
+        )
+      }
     }
 
     const args: string[] = ['create', '-f', format]
@@ -190,6 +243,30 @@ export class QemuImgService {
   async getImageInfo (path: string): Promise<ImageInfo> {
     this.debug.log(`Getting info for image: ${path}`)
 
+    if (isHdiImagePath(path)) {
+      try {
+        const output = await this.executor.execute(getHyperionBinary(), ['img', 'info', path])
+        const info = JSON.parse(output.trim())
+        const clusterSize = Number(info.cluster_size) || 65536
+        const allocClusters = Number(info.allocated_clusters) || 0
+        return {
+          filename: String(info.path || path),
+          format: 'hdi',
+          virtualSize: Number(info.virtual_size) || 0,
+          actualSize: Number(info.allocated_bytes) || (allocClusters * clusterSize),
+          clusterSize,
+          encrypted: false,
+          backingFile: info.backing_file ? String(info.backing_file) : undefined
+        }
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error)
+        if (errorMessage.includes('does not exist') || errorMessage.includes('No such file')) {
+          throw new StorageError(StorageErrorCode.IMAGE_NOT_FOUND, `Image not found: ${path}`, path, 'hyperion img info')
+        }
+        throw new StorageError(StorageErrorCode.COMMAND_FAILED, `Failed to get HDI info for ${path}: ${errorMessage}`, path, 'hyperion img info')
+      }
+    }
+
     try {
       const output = await this.executor.execute('qemu-img', [
         'info',
@@ -281,6 +358,17 @@ export class QemuImgService {
       )
     }
 
+    if (isHdiImagePath(path)) {
+      try {
+        await this.executor.execute(getHyperionBinary(), ['img', 'resize', path, `${newSizeGB * 1024}M`], { timeoutMs: 0 })
+        this.debug.log(`HDI image resized successfully: ${path} to ${newSizeGB}GB`)
+        return
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error)
+        throw new StorageError(StorageErrorCode.COMMAND_FAILED, `Failed to resize HDI image ${path}: ${errorMessage}`, path, 'hyperion img resize')
+      }
+    }
+
     try {
       await this.executor.execute('qemu-img', [
         'resize',
@@ -349,6 +437,12 @@ export class QemuImgService {
       const sourceInfo = await this.getImageInfo(sourcePath)
       const sourceFormat = sourceInfo.format
 
+      if (sourceFormat === 'hdi' || destFormat === 'hdi') {
+        await this.executor.execute(getHyperionBinary(), ['img', 'convert', sourcePath, destPath, destFormat], { timeoutMs: 0 })
+        this.debug.log(`HDI image converted successfully: ${sourcePath} -> ${destPath}`)
+        return
+      }
+
       const args: string[] = [
         'convert',
         // -t none: use a cache mode that bypasses the host page cache for the
@@ -398,6 +492,23 @@ export class QemuImgService {
    */
   async checkImage (path: string): Promise<ImageCheckResult> {
     this.debug.log(`Checking image: ${path}`)
+
+    if (isHdiImagePath(path)) {
+      try {
+        const output = await this.executor.execute(getHyperionBinary(), ['img', 'check', path], { timeoutMs: 0 })
+        const checkResult = JSON.parse(output.trim())
+        return {
+          errors: checkResult.ok ? 0 : (Number(checkResult.corrupt_entries) || 1),
+          leaks: Number(checkResult.leaked_clusters) || 0,
+          corruptions: Number(checkResult.corrupt_entries) || 0,
+          totalClusters: 0,
+          allocatedClusters: 0
+        }
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error)
+        throw new StorageError(StorageErrorCode.COMMAND_FAILED, `Failed to check HDI image ${path}: ${errorMessage}`, path, 'hyperion img check')
+      }
+    }
 
     try {
       // check scans the whole image — no timeout (a large/corrupt image can take

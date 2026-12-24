@@ -10,6 +10,7 @@ import {
 } from '../utils/processIdentity'
 import { redactSecrets } from '../utils/qemuArgSafety'
 import { QemuCommandBuilder, QemuCommandWithPinning } from './QemuCommandBuilder'
+import type { VMProcessHandle } from './HypervisorBackend'
 
 /**
  * QemuProcess manages the lifecycle of a QEMU virtual machine process.
@@ -19,7 +20,7 @@ import { QemuCommandBuilder, QemuCommandWithPinning } from './QemuCommandBuilder
  * pidfile after spawn to track the actual daemonized QEMU process. Without
  * -daemonize, the spawned child process PID is used directly.
  */
-export class QemuProcess {
+export class QemuProcess implements VMProcessHandle {
   private process: ChildProcess | null = null
   private pid: number | null = null
   private qmpSocketPath: string | null = null

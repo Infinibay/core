@@ -339,7 +339,7 @@ export const DEFAULT_DISK_PATH_PREFIX = '/var/lib/infinibay/disks'
 export const DEFAULT_QMP_SOCKET_PATH_PREFIX = '/var/lib/infinibay/sockets'
 
 /** Default disk image format */
-export const DEFAULT_DISK_FORMAT = 'qcow2'
+export const DEFAULT_DISK_FORMAT = 'hdi'
 
 /** Default disk image extension */
-export const DEFAULT_DISK_EXTENSION = '.qcow2'
+export const DEFAULT_DISK_EXTENSION = '.hdi'

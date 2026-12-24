@@ -591,6 +591,19 @@ export class HealthMonitor extends EventEmitter {
           continue
         }
 
+        // Defense-in-depth grace period: never reap a process whose pidfile was
+        // just written (<15s ago) in case a concurrent startVM/restartMachine is
+        // mid-transition between spawn and DB status update.
+        try {
+          const pidStat = fs.statSync(pidfilePath)
+          if (Date.now() - pidStat.mtimeMs < 15_000) {
+            this.debug.log(`Skipping ${internalName} (PID ${pid}): pidfile age < 15s (mid-start grace period)`)
+            continue
+          }
+        } catch {
+          // If stat fails, proceed with normal check
+        }
+
         // Process alive but VM not in 'running' state — this is an orphan
         this.debug.log('warn',
           `Orphan QEMU process ${pid} found for VM ${vmRecord.id} ` +
@@ -1025,10 +1038,10 @@ export class HealthMonitor extends EventEmitter {
     }
 
     // Pidfile cleanup - derive path from qmpSocketPath
-    // qmpSocketPath: /path/to/sockets/{internalName}.sock
+    // qmpSocketPath: /path/to/sockets/{internalName}.sock (QEMU) or /run/hyperion/{internalName}.ctl (Hyperion)
     // pidfilePath: {pidfileDir}/{internalName}.pid
     if (config.qmpSocketPath) {
-      const socketBasename = path.basename(config.qmpSocketPath, '.sock')
+      const socketBasename = path.basename(config.qmpSocketPath).replace(/\.(sock|ctl)$/, '')
       const pidfilePath = path.join(this.pidfileDir, `${socketBasename}.pid`)
       await orchestrator.executeCleanup(
         CleanupResourceType.PIDFILE,

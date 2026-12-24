@@ -25,7 +25,7 @@
  */
 
 import { EventEmitter } from 'events'
-import { QMPClient } from '../core/QMPClient'
+import type { VMControlClient } from '../core/HypervisorBackend'
 import { Debugger } from '../utils/debug'
 import {
   InstallationPhase,
@@ -56,7 +56,7 @@ const DEFAULT_MONITOR_CONFIG: MonitorConfig = {
  */
 export class InstallationMonitor extends EventEmitter {
   private readonly debug: Debugger
-  private readonly qmpClient: QMPClient
+  private readonly qmpClient: VMControlClient
   private readonly config: MonitorConfig
 
   // Monitoring state
@@ -84,7 +84,7 @@ export class InstallationMonitor extends EventEmitter {
    * @param qmpClient - Connected QMPClient instance
    * @param config - Optional monitoring configuration
    */
-  constructor (qmpClient: QMPClient, config?: Partial<MonitorConfig>) {
+  constructor (qmpClient: VMControlClient, config?: Partial<MonitorConfig>) {
     super()
     this.debug = new Debugger('installation-monitor')
     this.qmpClient = qmpClient

@@ -26,10 +26,22 @@ function cmdlineMatchesToken (cmdline: string, token: string): boolean {
  */
 
 /**
- * Verifies that the live process at `pid` is actually a VM's QEMU process before
- * any destructive signal. Identification: the QEMU cmdline always contains
- * `qemu-system` plus a token unique to the VM (its internalName, embedded in the
- * -qmp socket path and -pidfile path).
+ * Returns true if the NUL-delimited `/proc/<pid>/cmdline` belongs to a
+ * supported Infinibay hypervisor process (`qemu-system-*` or `hyperion`).
+ */
+function looksLikeHypervisorCmdline (raw: Buffer, cmdline: string): boolean {
+  if (cmdline.includes('qemu-system')) {
+    return true
+  }
+  const args = raw.toString('utf8').split('\0').filter(Boolean)
+  return args.some((arg) => arg === 'hyperion' || arg.endsWith('/hyperion'))
+}
+
+/**
+ * Verifies that the live process at `pid` is actually a VM's hypervisor process
+ * (`qemu-system-*` or `hyperion`) before any destructive signal. Identification:
+ * the cmdline always names the hypervisor binary plus a token unique to the VM
+ * (its internalName, embedded in the control socket path and pidfile path).
  *
  * Linux-only (reads /proc). On other platforms /proc is unavailable, so we cannot
  * verify and conservatively return true to preserve behavior on dev machines.
@@ -48,10 +60,10 @@ export function pidBelongsToVM (pid: number, token: string): boolean {
     const raw = fs.readFileSync(`/proc/${pid}/cmdline`)
     // /proc/<pid>/cmdline is NUL-delimited; normalize to spaces for matching.
     const cmdline = raw.toString('utf8').replace(/\0/g, ' ')
-    const looksLikeQemu = cmdline.includes('qemu-system')
+    const looksLikeHypervisor = looksLikeHypervisorCmdline(raw, cmdline)
     const matchesVM = cmdlineMatchesToken(cmdline, token)
-    if (!looksLikeQemu || !matchesVM) {
-      log.warn(`pidBelongsToVM: PID ${pid} does not match this VM (qemu=${looksLikeQemu}, token='${token}' matched=${matchesVM}) - refusing to signal it`)
+    if (!looksLikeHypervisor || !matchesVM) {
+      log.warn(`pidBelongsToVM: PID ${pid} does not match this VM (hypervisor=${looksLikeHypervisor}, token='${token}' matched=${matchesVM}) - refusing to signal it`)
       return false
     }
     return true
@@ -103,13 +115,13 @@ export function pidIdentityState (pid: number, token: string): PidIdentityState 
     const raw = fs.readFileSync(`/proc/${pid}/cmdline`)
     // /proc/<pid>/cmdline is NUL-delimited; normalize to spaces for matching.
     const cmdline = raw.toString('utf8').replace(/\0/g, ' ')
-    const looksLikeQemu = cmdline.includes('qemu-system')
+    const looksLikeHypervisor = looksLikeHypervisorCmdline(raw, cmdline)
     const matchesVM = cmdlineMatchesToken(cmdline, token)
-    if (looksLikeQemu && matchesVM) {
+    if (looksLikeHypervisor && matchesVM) {
       return 'match'
     }
-    // Readable cmdline but not this VM's QEMU — a definitively different process.
-    log.warn(`pidIdentityState: PID ${pid} is a DIFFERENT process (qemu=${looksLikeQemu}, token='${token}' matched=${matchesVM})`)
+    // Readable cmdline but not this VM's hypervisor — a definitively different process.
+    log.warn(`pidIdentityState: PID ${pid} is a DIFFERENT process (hypervisor=${looksLikeHypervisor}, token='${token}' matched=${matchesVM})`)
     return 'mismatch'
   } catch (error) {
     const err = error as NodeJS.ErrnoException

@@ -3,7 +3,7 @@
  */
 
 /** Supported disk image formats */
-export const SUPPORTED_IMAGE_FORMATS = ['qcow2', 'raw', 'vmdk', 'vdi', 'vhdx'] as const
+export const SUPPORTED_IMAGE_FORMATS = ['hdi', 'qcow2', 'raw', 'vmdk', 'vdi', 'vhdx'] as const
 
 /** Default qcow2 cluster size (64KB) */
 export const DEFAULT_CLUSTER_SIZE = 65536
@@ -14,7 +14,7 @@ export const MAX_SNAPSHOT_NAME_LENGTH = 64
 /**
  * Image format type alias
  */
-export type ImageFormat = 'qcow2' | 'raw' | 'vmdk' | 'vdi' | 'vhdx'
+export type ImageFormat = 'hdi' | 'qcow2' | 'raw' | 'vmdk' | 'vdi' | 'vhdx'
 
 /**
  * Storage error codes for structured error handling

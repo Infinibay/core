@@ -160,7 +160,7 @@ export interface MachineOptions {
  */
 export interface DiskOptions {
   path: string
-  format: 'qcow2' | 'raw'
+  format: 'hdi' | 'qcow2' | 'raw'
   bus: DiskBus
   cache: CacheMode
   discard?: boolean

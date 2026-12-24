@@ -1,6 +1,7 @@
 import { EventEmitter } from 'events'
 import * as net from 'net'
 import { Debugger } from '../utils/debug'
+import type { VMControlClient } from './HypervisorBackend'
 import {
   QMPGreeting,
   QMPMessage,
@@ -59,7 +60,7 @@ interface PendingCommand<T = unknown> {
  * await client.disconnect()
  * ```
  */
-export class QMPClient extends EventEmitter {
+export class QMPClient extends EventEmitter implements VMControlClient {
   /** Max time to wait for a graceful socket close before forcing teardown. */
   private static readonly DISCONNECT_TIMEOUT_MS = 5000
   /** Maximum buffered incoming bytes before aborting the connection (DoS guard). */

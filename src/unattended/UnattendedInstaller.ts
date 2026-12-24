@@ -29,7 +29,8 @@
 import * as path from 'path'
 import { promises as fsPromises } from 'fs'
 import { QemuCommandBuilder } from '../core/QemuCommandBuilder'
-import { QMPClient } from '../core/QMPClient'
+import type { HyperionSpecBuilder } from '../core/HyperionSpecBuilder'
+import type { VMControlClient } from '../core/HypervisorBackend'
 import { Debugger } from '../utils/debug'
 import { InstallationMonitor } from './InstallationMonitor'
 import {
@@ -188,7 +189,7 @@ export class UnattendedInstaller {
    * @param builder - QemuCommandBuilder instance
    * @param isoPath - Path to the installation ISO
    */
-  public mountInstallationMedia (builder: QemuCommandBuilder, isoPath: string): void {
+  public mountInstallationMedia (builder: QemuCommandBuilder | HyperionSpecBuilder, isoPath: string): void {
     this.debug.log(`Mounting installation media: ${isoPath}`)
 
     try {
@@ -225,7 +226,7 @@ export class UnattendedInstaller {
    * @returns Promise resolving to the installation result
    */
   public async monitorInstallation (
-    qmpClient: QMPClient,
+    qmpClient: VMControlClient,
     isoPath: string
   ): Promise<InstallationResult> {
     this.debug.log('Starting installation monitoring')
@@ -290,7 +291,7 @@ export class UnattendedInstaller {
    * @param isoPath - Path to the installation ISO to delete
    */
   public async cleanupInstallationMedia (
-    qmpClient: QMPClient,
+    qmpClient: VMControlClient,
     isoPath: string
   ): Promise<void> {
     this.debug.log('Cleaning up installation media')

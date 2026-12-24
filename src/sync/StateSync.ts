@@ -5,7 +5,7 @@
  * to ensure the database always reflects the actual QEMU VM state.
  */
 
-import { QMPClient } from '../core/QMPClient'
+import type { VMControlClient } from '../core/HypervisorBackend'
 import { QMPVMStatus } from '../types/qmp.types'
 import {
   DatabaseAdapter,
@@ -118,7 +118,7 @@ export class StateSync {
    * @param qmpClient Connected QMPClient instance for the VM
    * @returns SyncResult with success status and state transition details
    */
-  public async syncState (vmId: string, qmpClient: QMPClient): Promise<SyncResult> {
+  public async syncState (vmId: string, qmpClient: VMControlClient): Promise<SyncResult> {
     const timestamp = new Date()
 
     this.debug.log(`Syncing state for VM ${vmId}`)

@@ -9,6 +9,7 @@ import { UnattendedInstallConfig } from './unattended.types'
 import { FirewallDefaultAction } from './firewall.types'
 import type { PrismaClientLike, InfinizationDatabase } from '../db/PrismaAdapter'
 import type { OverlaySelfIdentity } from './overlay.types'
+import type { HypervisorKind } from '../config/systemPaths'
 
 // =============================================================================
 // Configuration Types
@@ -33,8 +34,8 @@ export type GpuMode = 'none' | 'vfio' | 'shared'
 export interface DiskConfig {
   /** Disk size in gigabytes */
   sizeGB: number
-  /** Disk format (default: 'qcow2') */
-  format?: 'qcow2' | 'raw'
+  /** Disk format (default: 'hdi') */
+  format?: 'hdi' | 'qcow2' | 'raw'
   /** Disk bus type (default: from diskBus config or 'virtio') */
   bus?: string
   /** Disk cache mode (default: from diskCacheMode config or 'writeback') */
@@ -418,6 +419,11 @@ export interface VMCreateConfig {
   enableAudio?: boolean
 
   /**
+   * Optional per-VM hypervisor backend override ('qemu' default, or 'hyperion').
+   * Defaults to `INFINIBAY_HYPERVISOR` env var (or 'qemu' when unset).
+   */
+  hypervisor?: HypervisorKind
+  /**
    * Enable USB tablet device for absolute mouse positioning.
    *
    * USB tablet provides absolute cursor positioning, eliminating the need
@@ -672,7 +678,7 @@ export const DEFAULT_PIDFILE_DIR = '/var/lib/infinibay/pids'
 export const DEFAULT_NETWORK_MODEL = 'virtio-net-pci'
 
 /** Default disk format */
-export const DEFAULT_DISK_FORMAT = 'qcow2'
+export const DEFAULT_DISK_FORMAT = 'hdi'
 
 /** Default disk bus */
 export const DEFAULT_DISK_BUS = 'virtio'
@@ -781,6 +787,11 @@ export interface InfinizationConfig {
    * arrives as call arguments, never from the DB.
    */
   overlay?: OverlaySelfIdentity
+  /**
+   * Optional hypervisor backend override ('qemu' default, or 'hyperion').
+   * Defaults to `INFINIBAY_HYPERVISOR` env var (or 'qemu' when unset).
+   */
+  hypervisor?: HypervisorKind
 }
 
 /**

@@ -111,7 +111,7 @@ export type NetworkModel = QemuNetworkOptions['model']
  * Storage format type for disk images.
  * Subset of formats supported for VM disk creation.
  */
-export type StorageFormat = 'qcow2' | 'raw'
+export type StorageFormat = 'hdi' | 'qcow2' | 'raw'
 
 // =============================================================================
 // Re-exports from Display Types
@@ -654,7 +654,7 @@ export const ConfigDefaults = {
   /** Storage defaults */
   storage: {
     /** Default disk format */
-    format: 'qcow2' as const,
+    format: 'hdi' as const,
     /** Default disk bus */
     bus: 'virtio' as const,
     /** Default cache mode */

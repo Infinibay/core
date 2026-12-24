@@ -48,6 +48,8 @@
 
 import { VMLifecycle } from './VMLifecycle'
 import { QMPClient } from './QMPClient'
+import { HyperionCtlClient } from './HyperionCtlClient'
+import type { VMControlClient, HypervisorKind } from './HypervisorBackend'
 import { KeyedMutex } from '../utils/KeyedMutex'
 import { GuestAgentClient } from './GuestAgentClient'
 import { PrismaAdapter, type InfinizationDatabase } from '../db/PrismaAdapter'
@@ -77,7 +79,7 @@ import {
 } from '../types/lifecycle.types'
 import { DEFAULT_HEALTH_CHECK_INTERVAL, ReconcileSummary } from '../types/sync.types'
 import { QMPBlockInfo } from '../types/qmp.types'
-import { getCoreEnv } from '../config/systemPaths'
+import { getCoreEnv, getHypervisorKind } from '../config/systemPaths'
 
 /**
  * Infinization is the main public API for VM management.
@@ -110,10 +112,11 @@ export class Infinization {
   // process-global serialization. See KeyedMutex for liveness/eviction notes.
   private readonly vmLock = new KeyedMutex()
 
-  // Configuration directories
+  // Configuration directories & hypervisor backend
   private readonly diskDir: string
   private readonly qmpSocketDir: string
   private readonly pidfileDir: string
+  private readonly hypervisor?: HypervisorKind
 
   /**
    * Creates a new Infinization instance.
@@ -129,6 +132,7 @@ export class Infinization {
     this.diskDir = config.diskDir ?? getCoreEnv('INFINIBAY_CORE_DISK_DIR', 'INFINIZATION_DISK_DIR') ?? DEFAULT_DISK_DIR
     this.qmpSocketDir = config.qmpSocketDir ?? getCoreEnv('INFINIBAY_CORE_SOCKET_DIR', 'INFINIZATION_SOCKET_DIR') ?? DEFAULT_QMP_SOCKET_DIR
     this.pidfileDir = config.pidfileDir ?? getCoreEnv('INFINIBAY_CORE_PID_DIR', 'INFINIZATION_PID_DIR') ?? DEFAULT_PIDFILE_DIR
+    this.hypervisor = config.hypervisor
 
     this.debug.log('Infinization instance created')
   }
@@ -624,10 +628,15 @@ export class Infinization {
 
     this.debug.log(`Attaching to running VM ${vmId} via ${qmpSocketPath}`)
 
-    const qmpClient = new QMPClient(qmpSocketPath, {
-      reconnect: true,
-      maxReconnectAttempts: 3
-    })
+    const qmpClient: VMControlClient = getHypervisorKind(this.hypervisor) === 'hyperion'
+      ? new HyperionCtlClient(qmpSocketPath, {
+          reconnect: true,
+          maxReconnectAttempts: 3
+        })
+      : new QMPClient(qmpSocketPath, {
+          reconnect: true,
+          maxReconnectAttempts: 3
+        })
     try {
       await qmpClient.connect()
 
@@ -673,7 +682,7 @@ export class Infinization {
    *
    * @param vmId - The VM identifier in the database
    */
-  public getQMPClient (vmId: string): QMPClient | undefined {
+  public getQMPClient (vmId: string): VMControlClient | undefined {
     return this.eventHandler.getQMPClient(vmId)
   }
 
@@ -801,7 +810,8 @@ export class Infinization {
       {
         diskDir: this.diskDir,
         qmpSocketDir: this.qmpSocketDir,
-        pidfileDir: this.pidfileDir
+        pidfileDir: this.pidfileDir,
+        hypervisor: this.hypervisor
       }
     )
   }

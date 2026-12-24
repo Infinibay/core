@@ -6,7 +6,7 @@
  */
 
 import { EventEmitter } from 'events'
-import { QMPClient } from '../core/QMPClient'
+import type { VMControlClient } from '../core/HypervisorBackend'
 import { QMPEventType, QMPTimestamp, QMPShutdownEventData, QMPVMStatus } from '../types/qmp.types'
 import {
   DatabaseAdapter,
@@ -102,7 +102,7 @@ const EVENT_TO_STATUS: Partial<Record<QMPEventType, DBVMStatus>> = {
  * Internal structure for tracking attached VMs
  */
 interface AttachedVM {
-  qmpClient: QMPClient
+  qmpClient: VMControlClient
   listeners: Map<string, (...args: unknown[]) => void>
 }
 
@@ -237,7 +237,7 @@ export class EventHandler extends EventEmitter {
    * @param vmId The VM identifier in the database
    * @param qmpClient Connected QMPClient instance
    */
-  public async attachToVM (vmId: string, qmpClient: QMPClient): Promise<void> {
+  public async attachToVM (vmId: string, qmpClient: VMControlClient): Promise<void> {
     if (this.attachedVMs.has(vmId)) {
       this.debug.log(`VM ${vmId} already attached, skipping`)
       return
@@ -379,7 +379,7 @@ export class EventHandler extends EventEmitter {
    * @param vmId The VM identifier
    * @returns The connected QMPClient instance, or undefined
    */
-  public getQMPClient (vmId: string): QMPClient | undefined {
+  public getQMPClient (vmId: string): VMControlClient | undefined {
     const client = this.attachedVMs.get(vmId)?.qmpClient
     if (!client || !client.isConnected()) {
       return undefined

@@ -197,7 +197,11 @@ export class VmConfigValidator {
    * @param diskCount - Number of disks (default: 1)
    * @returns Object with disk paths array, QMP socket path, and PID file path
    */
-  generatePaths (internalName: string, diskCount: number = 1): VMResourcePaths {
+  generatePaths (
+    internalName: string,
+    diskCount: number = 1,
+    diskFormat: 'hdi' | 'qcow2' | 'raw' | Array<'hdi' | 'qcow2' | 'raw'> = 'hdi'
+  ): VMResourcePaths {
     if (!isSafeVmIdentifier(internalName)) {
       throw new LifecycleError(
         LifecycleErrorCode.INVALID_CONFIG,
@@ -207,12 +211,14 @@ export class VmConfigValidator {
 
     const diskPaths: string[] = []
     for (let i = 0; i < diskCount; i++) {
+      const fmt = Array.isArray(diskFormat) ? (diskFormat[i] ?? 'hdi') : diskFormat
+      const ext = fmt === 'hdi' ? 'hdi' : (fmt === 'raw' ? 'raw' : 'qcow2')
       // First disk has no suffix, subsequent disks have -disk1, -disk2, etc.
       const suffix = i === 0 ? '' : `-disk${i}`
       diskPaths.push(
         assertConfinedPath(
           this.diskDir,
-          path.join(this.diskDir, `${internalName}${suffix}.qcow2`),
+          path.join(this.diskDir, `${internalName}${suffix}.${ext}`),
           'disk path'
         )
       )

@@ -66,3 +66,37 @@ export const UEFI_FIRMWARE_DIRS: readonly string[] = parseDirList(
 /** Path to the nftables binary used in exported ruleset shebangs. */
 export const NFT_BINARY: string =
   getCoreEnv('INFINIBAY_CORE_NFT_BINARY', 'INFINIZATION_NFT_BINARY') || DEFAULT_NFT_BINARY
+
+/** Supported hypervisor execution backends. Defaults to 'qemu'. */
+export type HypervisorKind = 'qemu' | 'hyperion'
+
+const DEFAULT_HYPERION_BINARY = '/usr/local/bin/hyperion'
+const DEFAULT_HYPERION_FB_DIR = '/dev/shm/hyperion'
+const DEFAULT_HYPERION_RUN_DIR = '/run/hyperion'
+
+/**
+ * Resolve the active hypervisor backend (`'qemu'` default, or `'hyperion'` when
+ * `INFINIBAY_HYPERVISOR=hyperion` or explicitly overridden).
+ */
+export function getHypervisorKind (override?: HypervisorKind): HypervisorKind {
+  if (override === 'hyperion' || override === 'qemu') {
+    return override
+  }
+  const raw = process.env.INFINIBAY_HYPERVISOR?.trim().toLowerCase()
+  return raw === 'hyperion' ? 'hyperion' : 'qemu'
+}
+
+/** Path to the Hyperion VMM binary (`INFINIBAY_HYPERION_BIN`). */
+export function getHyperionBinary (): string {
+  return process.env.INFINIBAY_HYPERION_BIN?.trim() || DEFAULT_HYPERION_BINARY
+}
+
+/** Shared-memory directory for Hyperion HFB0 framebuffers (`INFINIBAY_HYPERION_FB_DIR`). */
+export function getHyperionFbDir (): string {
+  return process.env.INFINIBAY_HYPERION_FB_DIR?.trim() || DEFAULT_HYPERION_FB_DIR
+}
+
+/** Runtime directory for Hyperion control sockets (`INFINIBAY_HYPERION_RUN_DIR`). */
+export function getHyperionRunDir (): string {
+  return process.env.INFINIBAY_HYPERION_RUN_DIR?.trim() || DEFAULT_HYPERION_RUN_DIR
+}

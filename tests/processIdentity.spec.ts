@@ -82,6 +82,26 @@ describe('processIdentity', () => {
       )
       expect(pidIdentityState(1234, 'my-vm-token')).toBe('match')
     })
+
+    // A readable Hyperion cmdline containing the token is also a 'match'.
+    ;(isLinux ? it : it.skip)("returns 'match' for a readable hyperion cmdline containing the token", () => {
+      const fs = require('fs') as typeof import('fs')
+      jest.spyOn(fs, 'readFileSync').mockReturnValue(
+        Buffer.from('/usr/local/bin/hyperion\0run\0--spec\0/var/lib/infinibay/pids/vm-hyp-1.spec.json\0--ctl-sock\0/var/lib/infinibay/sockets/vm-hyp-1.sock\0--pidfile\0/var/lib/infinibay/pids/vm-hyp-1.pid\0--daemonize\0', 'utf8')
+      )
+      expect(pidIdentityState(4321, 'vm-hyp-1')).toBe('match')
+      expect(pidBelongsToVM(4321, 'vm-hyp-1')).toBe(true)
+    })
+
+    // A non-hypervisor process whose args happen to include 'hyperion' as a directory segment must not match.
+    ;(isLinux ? it : it.skip)("returns 'mismatch' for a node process referencing a hyperion directory", () => {
+      const fs = require('fs') as typeof import('fs')
+      jest.spyOn(fs, 'readFileSync').mockReturnValue(
+        Buffer.from('node\0/home/user/hyperion/test.js\0vm-hyp-1\0', 'utf8')
+      )
+      expect(pidIdentityState(4322, 'vm-hyp-1')).toBe('mismatch')
+      expect(pidBelongsToVM(4322, 'vm-hyp-1')).toBe(false)
+    })
   })
 
   describe('isProcessAlive', () => {
