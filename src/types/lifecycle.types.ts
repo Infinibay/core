@@ -495,6 +495,14 @@ export interface VMStartConfig {
    * 'drop'. The backend should thread the department policy here on every start.
    */
   firewallDefaultAction?: FirewallDefaultAction
+  /** Optional Hyperion per-VM IPAM/embedded DHCP & anti-spoofing configuration. */
+  networkIpConfig?: HyperionNetworkIpConfig
+  /** Optional Hyperion inline L7/stateful firewall configuration. */
+  networkFirewall?: HyperionNetworkFirewallSpec
+  /** Optional Hyperion cumulative TX/RX/total byte transfer quotas. */
+  networkQuota?: HyperionNetworkQuotaSpec
+  /** Optional Hyperion per-VM anti-DoS rate limits (BW, PPS, SYN/s, BUM). */
+  networkRateLimits?: HyperionNetworkRateLimitsSpec
   /**
    * Opt out of QEMU's seccomp sandbox on this start (default: sandbox ON). Mirrors
    * VMCreateConfig.disableSandbox so the operator's choice is uniform across the

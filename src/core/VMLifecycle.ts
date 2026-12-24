@@ -1462,6 +1462,10 @@ export class VMLifecycle {
       this.debug.log(`Starting ${startHypervisor} process for VM: ${vmId}`)
       const qemuProcess: VMProcessHandle = await displayPortLock.runExclusive(DISPLAY_PORT_LOCK_KEY, async () => {
         if (startHypervisor === 'hyperion') {
+          if (config?.networkIpConfig) createConfig.networkIpConfig = config.networkIpConfig
+          if (config?.networkFirewall) createConfig.networkFirewall = config.networkFirewall
+          if (config?.networkQuota) createConfig.networkQuota = config.networkQuota
+          if (config?.networkRateLimits) createConfig.networkRateLimits = config.networkRateLimits
           const specBuilder = this.buildHyperionSpec(
             createConfig, diskPaths, qmpSocketPath, pidFilePath, tapDevice, macAddress,
             qemuBuildConfig
