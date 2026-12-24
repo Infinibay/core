@@ -3349,12 +3349,27 @@ export class VMLifecycle {
     }))
     builder.addDisks(diskSpecs)
 
-    const useVhostNet = fs.existsSync('/dev/vhost-net')
+    const hasInlinePipeline = Boolean(
+      config.networkIpConfig?.embeddedDhcp ||
+      config.networkIpConfig?.antiSpoofing ||
+      config.networkFirewall?.enabled ||
+      config.networkQuota ||
+      config.networkRateLimits
+    )
+    const useVhostNet = !hasInlinePipeline && fs.existsSync('/dev/vhost-net')
+    const hyperionNetModel = config.networkModel === 'hypernet' || config.networkModel === 'dual'
+      ? config.networkModel
+      : 'virtio-net'
     builder.setNetwork({
       tapDevice,
       macAddress,
       queues: effectiveNetworkQueues,
-      vhost: useVhostNet
+      vhost: useVhostNet,
+      model: hyperionNetModel,
+      ...(config.networkIpConfig ? { ipConfig: config.networkIpConfig } : {}),
+      ...(config.networkFirewall ? { firewall: config.networkFirewall } : {}),
+      ...(config.networkQuota ? { quota: config.networkQuota } : {}),
+      ...(config.networkRateLimits ? { rateLimits: config.networkRateLimits } : {})
     })
 
     const validatedFirmware = this.validator.validateUefiFirmware(vmOpts?.uefiFirmware ?? config.uefiFirmware)

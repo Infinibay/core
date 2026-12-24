@@ -10,6 +10,11 @@ export {
   type HyperionDiskFormat,
   type HyperionDiskSpec,
   type HyperionCdromSpec,
+  type HyperionNetworkModel,
+  type HyperionNetworkIpConfig,
+  type HyperionNetworkFirewallSpec,
+  type HyperionNetworkQuotaSpec,
+  type HyperionNetworkRateLimitsSpec,
   type HyperionNetworkSpec,
   type HyperionTpmSpec,
   type HyperionSerialChannelSpec,
@@ -23,6 +28,8 @@ export { HyperionProcess } from './core/HyperionProcess'
 export {
   HyperionCtlClient,
   type HyperionFramebufferInfo,
+  type HyperionNetFirewallStats,
+  type HyperionNetAuditTail,
   type HyperionShmInfo,
   type HyperionShmDeviceInfo,
   type HyperionHelloInfo

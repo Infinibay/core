@@ -262,4 +262,58 @@ describe('HyperionSpecBuilder', () => {
       }
     }
   })
+
+  it('serializes Hyperion network security, embedded DHCP, quotas, rateLimits, and HyperNet model', () => {
+    const builder = new HyperionSpecBuilder({
+      vmId: 'vm-net-sec',
+      name: 'NetSec VM',
+      internalName: 'vm-net-sec',
+      uuid: '22222222-2222-4222-8222-222222222222',
+      os: 'ubuntu-24.04',
+      cpuCores: 4,
+      ramGB: 4
+    })
+    builder.setNetwork({
+      tapDevice: 'vnet-sec01',
+      macAddress: '52:54:00:48:59:10',
+      queues: 8,
+      vhost: false,
+      model: 'hypernet',
+      ipConfig: {
+        assignedIp: '10.10.100.15',
+        prefixLen: 24,
+        gatewayIp: '10.10.100.1',
+        dnsIp: '10.10.100.1',
+        embeddedDhcp: true,
+        antiSpoofing: true
+      },
+      firewall: {
+        enabled: true,
+        defaultPolicy: 'deny',
+        blockQuic443: true
+      },
+      quota: {
+        txLimitBytes: 10_000_000_000,
+        rxLimitBytes: 20_000_000_000,
+        totalLimitBytes: 25_000_000_000
+      },
+      rateLimits: {
+        txBytesPerSec: 125_000_000,
+        maxTxPps: 50_000,
+        maxSynPps: 500,
+        maxBumPps: 200
+      }
+    })
+
+    const spec = builder.buildSpec()
+    expect(spec.network.model).toBe('hypernet')
+    expect(spec.network.queues).toBe(8)
+    expect(spec.network.ipConfig?.assignedIp).toBe('10.10.100.15')
+    expect(spec.network.ipConfig?.embeddedDhcp).toBe(true)
+    expect(spec.network.ipConfig?.antiSpoofing).toBe(true)
+    expect(spec.network.firewall?.enabled).toBe(true)
+    expect(spec.network.firewall?.defaultPolicy).toBe('deny')
+    expect(spec.network.quota?.totalLimitBytes).toBe(25_000_000_000)
+    expect(spec.network.rateLimits?.maxSynPps).toBe(500)
+  })
 })

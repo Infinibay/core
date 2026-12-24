@@ -55,6 +55,28 @@ interface HyperionCtlEvent {
   ts?: number
 }
 
+export interface HyperionNetFirewallStats {
+  enabled: boolean
+  embedded_dhcp: boolean
+  assigned_ip: string
+  tx_forwarded: number
+  tx_dropped: number
+  tx_dhcp_replied: number
+  rx_forwarded: number
+  rx_dropped: number
+  fw_allowed: number
+  fw_denied: number
+  conntrack_active: number
+  quota_tx_used: number
+  quota_rx_used: number
+  quota_drops: number
+}
+
+export interface HyperionNetAuditTail {
+  count: number
+  entries: Array<Record<string, unknown>>
+}
+
 export interface HyperionFramebufferInfo {
   shm_path: string
   magic: string
@@ -497,6 +519,60 @@ export class HyperionCtlClient extends EventEmitter implements VMControlClient {
 
   public async injectInput (payload: Record<string, unknown>): Promise<void> {
     await this.call('vm.inject_input', payload)
+  }
+
+  // ===========================================================================
+  // Native HyperionCtl Network Security, Firewall & Quota Controls
+  // ===========================================================================
+
+  public async netFirewallStats (): Promise<HyperionNetFirewallStats> {
+    return this.call<HyperionNetFirewallStats>('net.firewall.stats')
+  }
+
+  public async netFirewallAuditTail (limit: number = 64): Promise<HyperionNetAuditTail> {
+    return this.call<HyperionNetAuditTail>('net.firewall.audit_tail', { limit })
+  }
+
+  public async setNetFirewallPolicy (options: {
+    defaultDeny: boolean
+    blockQuic443?: boolean
+  }): Promise<HyperionNetFirewallStats> {
+    return this.call<HyperionNetFirewallStats>('net.firewall.set_policy', {
+      default_deny: options.defaultDeny,
+      block_quic_443: options.blockQuic443 === true
+    })
+  }
+
+  public async updateNetQuota (options: {
+    txLimitBytes?: number
+    rxLimitBytes?: number
+    totalLimitBytes?: number
+    alertOnly?: boolean
+    resetUsage?: boolean
+  }): Promise<HyperionNetFirewallStats> {
+    return this.call<HyperionNetFirewallStats>('net.quota.update', {
+      tx_limit_bytes: options.txLimitBytes ?? 0,
+      rx_limit_bytes: options.rxLimitBytes ?? 0,
+      total_limit_bytes: options.totalLimitBytes ?? 0,
+      alert_only: options.alertOnly === true,
+      reset_usage: options.resetUsage === true
+    })
+  }
+
+  public async updateNetRateLimits (options: {
+    txBytesPerSec?: number
+    rxBytesPerSec?: number
+    maxTxPps?: number
+    maxSynPps?: number
+    maxBumPps?: number
+  }): Promise<HyperionNetFirewallStats> {
+    return this.call<HyperionNetFirewallStats>('net.qos.update', {
+      tx_bytes_per_sec: options.txBytesPerSec ?? 0,
+      rx_bytes_per_sec: options.rxBytesPerSec ?? 0,
+      max_tx_pps: options.maxTxPps ?? 0,
+      max_syn_pps: options.maxSynPps ?? 0,
+      max_bum_pps: options.maxBumPps ?? 0
+    })
   }
 
   // ===========================================================================

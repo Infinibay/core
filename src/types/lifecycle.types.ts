@@ -10,6 +10,12 @@ import { FirewallDefaultAction } from './firewall.types'
 import type { PrismaClientLike, InfinizationDatabase } from '../db/PrismaAdapter'
 import type { OverlaySelfIdentity } from './overlay.types'
 import type { HypervisorKind } from '../config/systemPaths'
+import type {
+  HyperionNetworkIpConfig,
+  HyperionNetworkFirewallSpec,
+  HyperionNetworkQuotaSpec,
+  HyperionNetworkRateLimitsSpec
+} from '../core/HyperionSpecBuilder'
 
 // =============================================================================
 // Configuration Types
@@ -192,6 +198,14 @@ export interface VMCreateConfig {
    * @default Auto-calculated: min(cpuCores, 4)
    */
   networkQueues?: number
+  /** Optional Hyperion per-VM IPAM/embedded DHCP & anti-spoofing configuration. */
+  networkIpConfig?: HyperionNetworkIpConfig
+  /** Optional Hyperion inline L7/stateful firewall configuration. */
+  networkFirewall?: HyperionNetworkFirewallSpec
+  /** Optional Hyperion cumulative TX/RX/total byte transfer quotas. */
+  networkQuota?: HyperionNetworkQuotaSpec
+  /** Optional Hyperion per-VM anti-DoS rate limits (BW, PPS, SYN/s, BUM). */
+  networkRateLimits?: HyperionNetworkRateLimitsSpec
   /**
    * Enable memory balloon device for dynamic memory management.
    * Requires virtio-balloon driver in guest OS.
