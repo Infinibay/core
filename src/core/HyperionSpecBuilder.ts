@@ -56,11 +56,47 @@ export interface HyperionCdromSpec {
   readonly: true
 }
 
+export type HyperionNetworkModel = 'virtio-net' | 'hypernet' | 'dual'
+
+export interface HyperionNetworkIpConfig {
+  assignedIp: string
+  prefixLen?: number
+  gatewayIp?: string
+  dnsIp?: string
+  embeddedDhcp?: boolean
+  antiSpoofing?: boolean
+}
+
+export interface HyperionNetworkFirewallSpec {
+  enabled: boolean
+  defaultPolicy?: 'allow' | 'deny'
+  blockQuic443?: boolean
+}
+
+export interface HyperionNetworkQuotaSpec {
+  txLimitBytes?: number
+  rxLimitBytes?: number
+  totalLimitBytes?: number
+}
+
+export interface HyperionNetworkRateLimitsSpec {
+  txBytesPerSec?: number
+  rxBytesPerSec?: number
+  maxTxPps?: number
+  maxSynPps?: number
+  maxBumPps?: number
+}
+
 export interface HyperionNetworkSpec {
   tapDevice: string
   macAddress: string
   queues: number
   vhost: boolean
+  model?: HyperionNetworkModel
+  ipConfig?: HyperionNetworkIpConfig
+  firewall?: HyperionNetworkFirewallSpec
+  quota?: HyperionNetworkQuotaSpec
+  rateLimits?: HyperionNetworkRateLimitsSpec
 }
 
 export interface HyperionTpmSpec {
@@ -420,12 +456,22 @@ export class HyperionSpecBuilder {
     macAddress: string
     queues?: number
     vhost?: boolean
+    model?: HyperionNetworkModel
+    ipConfig?: HyperionNetworkIpConfig
+    firewall?: HyperionNetworkFirewallSpec
+    quota?: HyperionNetworkQuotaSpec
+    rateLimits?: HyperionNetworkRateLimitsSpec
   }): this {
     this.spec.network = {
       tapDevice: assertSafeOptionValue(options.tapDevice, 'network.tapDevice'),
       macAddress: assertSafeOptionValue(options.macAddress, 'network.macAddress'),
-      queues: Math.max(1, Math.min(4, Math.trunc(options.queues ?? 1))),
-      vhost: options.vhost === true
+      queues: Math.max(1, Math.min(64, Math.trunc(options.queues ?? 1))),
+      vhost: options.vhost === true,
+      ...(options.model ? { model: options.model } : {}),
+      ...(options.ipConfig ? { ipConfig: options.ipConfig } : {}),
+      ...(options.firewall ? { firewall: options.firewall } : {}),
+      ...(options.quota ? { quota: options.quota } : {}),
+      ...(options.rateLimits ? { rateLimits: options.rateLimits } : {})
     }
     return this
   }
