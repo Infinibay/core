@@ -401,7 +401,7 @@ export class UnattendedInstaller {
 
       switch (os) {
         case 'ubuntu':
-          managerModuleName = 'unattendedUbuntuManager'
+          managerModuleName = 'cloudInitInstaller'
           break
 
         case 'windows10':
@@ -410,7 +410,7 @@ export class UnattendedInstaller {
           break
 
         case 'fedora':
-          managerModuleName = 'unattendedRedHatManager'
+          managerModuleName = 'kickstartInstaller'
           break
 
         default:
@@ -432,14 +432,14 @@ export class UnattendedInstaller {
         // Get the appropriate export based on OS
         switch (os) {
           case 'ubuntu':
-            ManagerClass = managerModule.UnattendedUbuntuManager
+            ManagerClass = managerModule.CloudInitInstaller ?? managerModule.UnattendedUbuntuManager
             break
           case 'windows10':
           case 'windows11':
             ManagerClass = managerModule.UnattendedWindowsManager
             break
           case 'fedora':
-            ManagerClass = managerModule.UnattendedRedHatManager
+            ManagerClass = managerModule.KickstartInstaller ?? managerModule.UnattendedRedHatManager
             break
           default:
             throw new Error(`No manager class found for ${os}`)
