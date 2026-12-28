@@ -1,6 +1,6 @@
 {
   "name": "@infinibay/core",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "Infinibay Core — custom virtualization engine for managing QEMU VMs",
   "homepage": "https://github.com/infinibay/core",
   "repository": {
