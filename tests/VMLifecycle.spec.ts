@@ -878,4 +878,38 @@ describe('VMLifecycle', () => {
       expect(lastDisplayAddr()).toBe('127.0.0.1')
     })
   })
+
+  describe('hypervisor-aware default disk format at create()', () => {
+    it('defaults to qcow2 (not hdi) when hypervisor is qemu and disk format is omitted', async () => {
+      await lifecycle.create(makeCreateConfig({
+        hypervisor: 'qemu',
+        disks: [{ sizeGB: 50, bus: 'virtio', cache: 'writeback' }]
+      }))
+
+      expect(qemuImg.createImage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          path: expect.stringMatching(/\.qcow2$/),
+          format: 'qcow2',
+          sizeGB: 50
+        })
+      )
+    })
+
+    it('defaults to hdi when hypervisor is hyperion and disk format is omitted', async () => {
+      // Stop right after disk creation so we don't try to spawn a real Hyperion binary in unit tests.
+      qemuImg.createImage.mockRejectedValueOnce(new Error('stop-after-disk'))
+      await expect(lifecycle.create(makeCreateConfig({
+        hypervisor: 'hyperion',
+        disks: [{ sizeGB: 50, bus: 'virtio', cache: 'writeback' }]
+      }))).rejects.toThrow('stop-after-disk')
+
+      expect(qemuImg.createImage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          path: expect.stringMatching(/\.hdi$/),
+          format: 'hdi',
+          sizeGB: 50
+        })
+      )
+    })
+  })
 })

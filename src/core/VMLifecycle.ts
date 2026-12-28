@@ -275,13 +275,10 @@ export class VMLifecycle {
     const hypervisor = this.resolveHypervisor(config.hypervisor)
 
     // Generate paths using internalName (not vmId) for filesystem resources.
-    // Both QEMU and Hyperion natively support qcow2 (default, including linked
-    // clones & snapshots) and raw disks when explicitly requested per disk.
-    const requestedDiskFormats = config.disks.map((d) => d.format ?? DEFAULT_DISK_FORMAT)
-    const hasNonDefaultDiskFormat = requestedDiskFormats.some((fmt) => fmt !== DEFAULT_DISK_FORMAT)
-    const paths = hasNonDefaultDiskFormat
-      ? this.validator.generatePaths(config.internalName, config.disks.length, requestedDiskFormats)
-      : this.validator.generatePaths(config.internalName, config.disks.length)
+    // Hyperion defaults to native HDI (.hdi); QEMU cannot boot HDI and defaults to qcow2.
+    const defaultDiskFormat = this.defaultDiskFormatForHypervisor(hypervisor)
+    const requestedDiskFormats = config.disks.map((d) => d.format ?? defaultDiskFormat)
+    const paths = this.validator.generatePaths(config.internalName, config.disks.length, requestedDiskFormats)
 
     // For Hyperion, place the HyperionCtl socket inside the shared hyperion_run
     // directory (/run/hyperion/<internalName>.ctl) so both backend and infinigpu-host
@@ -385,7 +382,7 @@ export class VMLifecycle {
       for (let i = 0; i < config.disks.length; i++) {
         const diskConfig = config.disks[i]
         const diskPath = paths.diskPaths[i]
-        const targetFormat = diskConfig.format ?? DEFAULT_DISK_FORMAT
+        const targetFormat = diskConfig.format ?? defaultDiskFormat
 
         if (targetFormat === 'raw' && diskConfig.backingFile) {
           if (diskConfig.backingFile.toLowerCase().endsWith('.raw')) {
@@ -2573,6 +2570,14 @@ export class VMLifecycle {
   }
 
   /**
+   * Resolves the default disk image format for a given hypervisor backend.
+   * Hyperion uses native HDI (.hdi); QEMU cannot boot HDI and defaults to qcow2.
+   */
+  private defaultDiskFormatForHypervisor (hypervisor: HypervisorKind): 'hdi' | 'qcow2' {
+    return hypervisor === 'hyperion' ? DEFAULT_DISK_FORMAT : 'qcow2'
+  }
+
+  /**
    * Resolves and confines Hyperion's control socket path inside `hyperionRunDir`
    * (defaults to `getHyperionRunDir()`, i.e. `/run/hyperion` shared with `infinigpu-host`).
    */
@@ -2896,10 +2901,10 @@ export class VMLifecycle {
       )
     }
 
-    // Disks - build DiskOptions array from config and paths
+    // Disks - build DiskOptions array from config and paths (QEMU never boots .hdi)
     const diskOptions = config.disks.map((diskConfig, index) => ({
       path: diskPaths[index],
-      format: (diskConfig.format ?? DEFAULT_DISK_FORMAT) as 'hdi' | 'qcow2' | 'raw',
+      format: (diskConfig.format ?? (diskPaths[index].toLowerCase().endsWith('.raw') ? 'raw' : 'qcow2')) as 'hdi' | 'qcow2' | 'raw',
       bus: (diskConfig.bus ?? effectiveDiskBus) as 'virtio' | 'scsi' | 'ide' | 'sata',
       cache: (diskConfig.cache ?? effectiveDiskCacheMode) as 'writeback' | 'writethrough' | 'none' | 'unsafe',
       discard: diskConfig.discard ?? true,
