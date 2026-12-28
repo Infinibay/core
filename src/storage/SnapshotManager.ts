@@ -1,3 +1,5 @@
+import * as fs from 'fs'
+import * as path from 'path'
 import { CommandExecutor, CommandExecutionError } from '@utils/commandExecutor'
 import { Debugger } from '@utils/debug'
 import {
@@ -38,8 +40,24 @@ export class SnapshotManager {
     this.debug = new Debugger('snapshot-manager')
   }
 
+  private isHdiPath (imagePath: string): boolean {
+    return imagePath.toLowerCase().endsWith('.hdi')
+  }
+
+  private hdiSnapshotsRoot (imagePath: string): string {
+    return `${imagePath}.snapshots`
+  }
+
+  private hdiSnapshotDir (imagePath: string, name: string): string {
+    return path.join(this.hdiSnapshotsRoot(imagePath), name)
+  }
+
+  private async copyReflinkSparse (src: string, dst: string): Promise<void> {
+    await this.executor.execute('cp', ['--reflink=auto', '--sparse=always', '--', src, dst], { timeoutMs: 0 })
+  }
+
   /**
-   * Creates a new internal snapshot in a qcow2 image.
+   * Creates a new snapshot in a qcow2 or Hyperion HDI (.hdi) image.
    * WARNING: VM must be stopped before creating snapshots.
    * @param options - Snapshot creation options
    * @throws StorageError if snapshot creation fails or name is invalid
@@ -49,6 +67,42 @@ export class SnapshotManager {
     this.validateSnapshotName(name)
     const descMsg = description ? ` (${description})` : ''
     this.debug.log(`Creating snapshot '${name}'${descMsg} in image: ${imagePath}`)
+
+    if (this.isHdiPath(imagePath)) {
+      if (!fs.existsSync(imagePath)) {
+        throw new StorageError(StorageErrorCode.IMAGE_NOT_FOUND, `Image not found: ${imagePath}`, imagePath, 'hdi snapshot create')
+      }
+      const snapDir = this.hdiSnapshotDir(imagePath, name)
+      if (fs.existsSync(snapDir)) {
+        throw new StorageError(StorageErrorCode.SNAPSHOT_ALREADY_EXISTS, `Snapshot '${name}' already exists in image ${imagePath}`, imagePath, 'hdi snapshot create')
+      }
+      const tmpDir = `${snapDir}.tmp-${Date.now()}`
+      fs.mkdirSync(tmpDir, { recursive: true })
+      try {
+        await this.copyReflinkSparse(imagePath, path.join(tmpDir, 'disk.hdi'))
+        const dataPath = `${imagePath}.data`
+        let vmSize = fs.statSync(imagePath).size
+        if (fs.existsSync(dataPath)) {
+          await this.copyReflinkSparse(dataPath, path.join(tmpDir, 'disk.hdi.data'))
+          vmSize += fs.statSync(dataPath).size
+        }
+        const meta = {
+          id: String(Date.now()),
+          name,
+          description: description || undefined,
+          createdAt: new Date().toISOString(),
+          vmSize
+        }
+        fs.writeFileSync(path.join(tmpDir, 'meta.json'), JSON.stringify(meta, null, 2))
+        fs.renameSync(tmpDir, snapDir)
+        this.debug.log(`HDI snapshot '${name}' created successfully at ${snapDir}`)
+        return
+      } catch (err) {
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+        const msg = err instanceof Error ? err.message : String(err)
+        throw new StorageError(StorageErrorCode.COMMAND_FAILED, `Failed to create HDI snapshot '${name}': ${msg}`, imagePath, 'hdi snapshot create')
+      }
+    }
 
     try {
       await this.executor.execute('qemu-img', [
@@ -111,6 +165,36 @@ export class SnapshotManager {
   async listSnapshots (imagePath: string): Promise<SnapshotInfo[]> {
     this.debug.log(`Listing snapshots in image: ${imagePath}`)
 
+    if (this.isHdiPath(imagePath)) {
+      if (!fs.existsSync(imagePath)) {
+        throw new StorageError(StorageErrorCode.IMAGE_NOT_FOUND, `Image not found: ${imagePath}`, imagePath, 'hdi snapshot list')
+      }
+      const root = this.hdiSnapshotsRoot(imagePath)
+      if (!fs.existsSync(root)) return []
+      const entries = fs.readdirSync(root, { withFileTypes: true }).filter(e => e.isDirectory() && !e.name.includes('.tmp-'))
+      const out: SnapshotInfo[] = []
+      let idx = 1
+      for (const entry of entries) {
+        const metaPath = path.join(root, entry.name, 'meta.json')
+        if (!fs.existsSync(metaPath)) continue
+        try {
+          const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
+          out.push({
+            id: String(meta.id ?? idx),
+            name: String(meta.name || entry.name),
+            vmSize: Number(meta.vmSize || 0),
+            date: typeof meta.createdAt === 'string' ? meta.createdAt : new Date().toISOString(),
+            vmClock: '00:00:00.000'
+          })
+          idx++
+        } catch {
+          // Ignore malformed sidecar metadata
+        }
+      }
+      out.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
+      return out
+    }
+
     try {
       const output = await this.executor.execute('qemu-img', [
         'snapshot',
@@ -153,6 +237,34 @@ export class SnapshotManager {
   async revertSnapshot (imagePath: string, snapshotName: string): Promise<void> {
     this.validateSnapshotName(snapshotName)
     this.debug.log(`Reverting image ${imagePath} to snapshot '${snapshotName}'`)
+
+    if (this.isHdiPath(imagePath)) {
+      if (!fs.existsSync(imagePath)) {
+        throw new StorageError(StorageErrorCode.IMAGE_NOT_FOUND, `Image not found: ${imagePath}`, imagePath, 'hdi snapshot revert')
+      }
+      const snapDir = this.hdiSnapshotDir(imagePath, snapshotName)
+      const snapMeta = path.join(snapDir, 'disk.hdi')
+      if (!fs.existsSync(snapMeta)) {
+        throw new StorageError(StorageErrorCode.SNAPSHOT_NOT_FOUND, `Snapshot '${snapshotName}' not found in image ${imagePath}`, imagePath, 'hdi snapshot revert')
+      }
+      try {
+        const tmpMeta = `${imagePath}.revert-${Date.now()}`
+        await this.copyReflinkSparse(snapMeta, tmpMeta)
+        fs.renameSync(tmpMeta, imagePath)
+        const snapData = path.join(snapDir, 'disk.hdi.data')
+        if (fs.existsSync(snapData)) {
+          const dataPath = `${imagePath}.data`
+          const tmpData = `${dataPath}.revert-${Date.now()}`
+          await this.copyReflinkSparse(snapData, tmpData)
+          fs.renameSync(tmpData, dataPath)
+        }
+        this.debug.log(`HDI image reverted to snapshot '${snapshotName}' successfully`)
+        return
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        throw new StorageError(StorageErrorCode.COMMAND_FAILED, `Failed to revert HDI snapshot '${snapshotName}': ${msg}`, imagePath, 'hdi snapshot revert')
+      }
+    }
 
     try {
       await this.executor.execute('qemu-img', [
@@ -228,6 +340,20 @@ export class SnapshotManager {
     this.validateSnapshotName(snapshotName)
     this.debug.log(`Materializing snapshot '${snapshotName}' of ${sourcePath} -> ${destPath}`)
 
+    if (this.isHdiPath(sourcePath)) {
+      const snapDir = this.hdiSnapshotDir(sourcePath, snapshotName)
+      const snapMeta = path.join(snapDir, 'disk.hdi')
+      if (!fs.existsSync(snapMeta)) {
+        throw new StorageError(StorageErrorCode.SNAPSHOT_NOT_FOUND, `Snapshot '${snapshotName}' not found in image ${sourcePath}`, sourcePath, 'hdi snapshot materialize')
+      }
+      await this.copyReflinkSparse(snapMeta, destPath)
+      const snapData = path.join(snapDir, 'disk.hdi.data')
+      if (fs.existsSync(snapData)) {
+        await this.copyReflinkSparse(snapData, `${destPath}.data`)
+      }
+      return
+    }
+
     try {
       // -l <snapshot>: read the named internal snapshot instead of the current
       // top. Disk-sized op => no timeout (a multi-GB convert must not be SIGKILLed
@@ -287,6 +413,18 @@ export class SnapshotManager {
   async deleteSnapshot (imagePath: string, snapshotName: string): Promise<void> {
     this.validateSnapshotName(snapshotName)
     this.debug.log(`Deleting snapshot '${snapshotName}' from image: ${imagePath}`)
+
+    if (this.isHdiPath(imagePath)) {
+      if (!fs.existsSync(imagePath)) {
+        throw new StorageError(StorageErrorCode.IMAGE_NOT_FOUND, `Image not found: ${imagePath}`, imagePath, 'hdi snapshot delete')
+      }
+      const snapDir = this.hdiSnapshotDir(imagePath, snapshotName)
+      if (fs.existsSync(snapDir)) {
+        fs.rmSync(snapDir, { recursive: true, force: true })
+        this.debug.log(`HDI snapshot '${snapshotName}' deleted successfully`)
+      }
+      return
+    }
 
     try {
       await this.executor.execute('qemu-img', [
