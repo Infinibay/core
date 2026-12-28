@@ -407,7 +407,7 @@ export class BackupService extends EventEmitter {
       }
       if (exists) {
         const preRestorePath = `${targetPath}.prerestore.${Date.now()}.bak`
-        await this.durableRename(targetPath, preRestorePath)
+        await this.durableRenameDisk(targetPath, preRestorePath)
         rollbackEntries.push({ targetPath, preRestorePath })
       } else {
         rollbackEntries.push({ targetPath, preRestorePath: null })
@@ -453,12 +453,12 @@ export class BackupService extends EventEmitter {
             await stagePreRestoreBackup(targetPath)
             await this.imageLock.runExclusive(this.imageKey(targetPath), async () => {
               const tmpPath = `${targetPath}.restore.tmp`
-              await this.safeUnlink(tmpPath)
+              await this.safeUnlinkDisk(tmpPath)
               try {
                 await this.snapshotMgr.materializeSnapshot(sourcePath, sourceDisk.backupPath, tmpPath)
-                await this.durableRename(tmpPath, targetPath)
+                await this.durableRenameDisk(tmpPath, targetPath)
               } catch (err) {
-                await this.safeUnlink(tmpPath)
+                await this.safeUnlinkDisk(tmpPath)
                 throw err
               }
             })
@@ -483,7 +483,7 @@ export class BackupService extends EventEmitter {
       // All disks succeeded: discard pre-restore rollback backups.
       for (const entry of rollbackEntries) {
         if (entry.preRestorePath) {
-          await this.safeUnlink(entry.preRestorePath)
+          await this.safeUnlinkDisk(entry.preRestorePath)
         }
       }
     } catch (error) {
@@ -492,9 +492,9 @@ export class BackupService extends EventEmitter {
         const entry = rollbackEntries[j]
         try {
           if (entry.preRestorePath) {
-            await this.durableRename(entry.preRestorePath, entry.targetPath)
+            await this.durableRenameDisk(entry.preRestorePath, entry.targetPath)
           } else {
-            await this.safeUnlink(entry.targetPath)
+            await this.safeUnlinkDisk(entry.targetPath)
           }
         } catch (rbErr) {
           this.debug.log('warn', `Failed to roll back disk ${entry.targetPath}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`)
@@ -842,7 +842,7 @@ export class BackupService extends EventEmitter {
       } catch { /* ignore */ }
     }
     for (const tmp of strategy.tempFiles) {
-      await this.safeUnlink(tmp)
+      await this.safeUnlinkDisk(tmp)
     }
     for (const [sourcePath, snapName] of strategy.transientSnapshots) {
       try {
@@ -1042,7 +1042,7 @@ export class BackupService extends EventEmitter {
         backupPath: snapshotName,
         originalSize: sourceInfo.virtualSize,
         backupSize: 0, // Internal snapshots initially consume no extra space
-        format: 'qcow2'
+        format: sourcePath.toLowerCase().endsWith('.hdi') ? 'hdi' : 'qcow2'
       }
 
       metadata.disks.push(diskInfo)
@@ -1427,20 +1427,24 @@ export class BackupService extends EventEmitter {
           convertSource = childBacking as string
         }
 
+        const targetFormat: 'hdi' | 'qcow2' | 'raw' = targetPath.toLowerCase().endsWith('.hdi')
+          ? 'hdi'
+          : (targetPath.toLowerCase().endsWith('.raw') ? 'raw' : 'qcow2')
+
         await this.qemuImg.convertImage({
           sourcePath: convertSource,
           destPath: tmpPath,
-          destFormat: 'qcow2',
+          destFormat: targetFormat,
           compress: false
         })
 
-        // Atomic + DURABLE swap: fsync the new image, rename over the target, then
-        // fsync the parent dir — so a crash right after restore cannot resurrect
-        // the old target or lose the freshly written data (L65).
-        await this.durableRename(tmpPath, targetPath)
+        // Atomic + DURABLE swap: fsync the new image (and companion .data plane for HDI),
+        // rename over the target, then fsync the parent dir — so a crash right after restore
+        // cannot resurrect the old target or split-brain HDI metadata & data (L65).
+        await this.durableRenameDisk(tmpPath, targetPath)
       } catch (error) {
         // Never leave a partial temp behind; the original target is untouched.
-        await this.safeUnlink(tmpPath)
+        await this.safeUnlinkDisk(tmpPath)
         const msg = error instanceof Error ? error.message : String(error)
         if (/no space left on device|enospc/i.test(msg)) {
           throw new BackupError(
@@ -1483,6 +1487,35 @@ export class BackupService extends EventEmitter {
     } catch {
       /* file may not exist — fine */
     }
+  }
+
+  /**
+   * Unlinks a disk path AND its Hyperion HDI companion `.data` plane if present.
+   */
+  private async safeUnlinkDisk (filePath: string): Promise<void> {
+    await this.safeUnlink(filePath)
+    await this.safeUnlink(`${filePath}.data`)
+  }
+
+  /**
+   * Durably renames a disk path AND its companion `.data` plane if present (HDI v1).
+   * Renames the data plane before metadata so a partial failure never pairs new
+   * metadata with stale sectors.
+   */
+  private async durableRenameDisk (srcPath: string, dstPath: string): Promise<void> {
+    const srcData = `${srcPath}.data`
+    const dstData = `${dstPath}.data`
+    let hasSrcData = false
+    try {
+      await stat(srcData)
+      hasSrcData = true
+    } catch {
+      hasSrcData = false
+    }
+    if (hasSrcData) {
+      await this.durableRename(srcData, dstData)
+    }
+    await this.durableRename(srcPath, dstPath)
   }
 
   /**

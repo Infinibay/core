@@ -51,8 +51,10 @@ const POST_JUMP_REMOVAL_DELAY_MS = 500
 /** Delay after flushing chain before deletion (ms) */
 const POST_FLUSH_DELAY_MS = 500
 
-/** Base chain name for forwarding VM traffic */
+/** Base chain names for VM traffic: forward (L2 east-west), input/output (L3 gateway/internet north-south) */
 const BASE_FORWARD_CHAIN = 'forward'
+const BASE_INPUT_CHAIN = 'input'
+const BASE_OUTPUT_CHAIN = 'output'
 
 /** Strict allowlists for nftables identifiers (prevent rule injection). */
 const TAP_DEVICE_NAME_RE = /^[A-Za-z0-9_.-]{1,15}$/
@@ -1129,37 +1131,28 @@ export class NftablesService {
    * Creates the base forward chain with hook if it doesn't exist.
    */
   private async createBaseChainIfNotExists (): Promise<void> {
-    const chainExists = await this.chainExists(BASE_FORWARD_CHAIN)
+    const baseChains: Array<{ name: string; hook: 'forward' | 'input' | 'output' }> = [
+      { name: BASE_FORWARD_CHAIN, hook: 'forward' },
+      { name: BASE_INPUT_CHAIN, hook: 'input' },
+      { name: BASE_OUTPUT_CHAIN, hook: 'output' }
+    ]
 
-    if (chainExists) {
-      this.debug.log(`Base chain ${BASE_FORWARD_CHAIN} already exists`)
-      // Ensure DHCP rules exist even if chain already exists
-      await this.addDHCPAllowRules()
-      return
+    for (const bc of baseChains) {
+      const exists = await this.chainExists(bc.name)
+      if (!exists) {
+        this.debug.log(`Creating base chain ${bc.name} (hook ${bc.hook})`)
+        // Keep `policy accept` on shared bridge base chains so unrelated host bridges
+        // are never affected; default-deny is enforced per-VM inside each VM chain.
+        await this.exec([
+          'add', 'chain',
+          INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
+          bc.name,
+          `{ type filter hook ${bc.hook} priority ${DEFAULT_CHAIN_PRIORITY}; policy accept; }`
+        ])
+      }
     }
 
-    this.debug.log(`Creating base chain ${BASE_FORWARD_CHAIN}`)
-
-    // Create base chain with forward hook.
-    //
-    // IMPORTANT: the base forward chain keeps `policy accept` ON PURPOSE. This is a
-    // bridge-family chain hooked at `forward`, so it sees ALL bridged forwarding on
-    // the host — not just infinization-managed TAPs. Setting `policy drop` here would
-    // silently break any unrelated bridge on the box. Default-deny is enforced
-    // PER-VM instead: applyRules() appends a terminal `drop` to each VM chain
-    // (see buildAtomicRuleset), so traffic jumped into a VM chain that isn't
-    // explicitly accepted is dropped within that chain. DHCP is allowed here (above
-    // the jump rules) so VMs can still obtain a lease under default-deny.
-    await this.exec([
-      'add', 'chain',
-      INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
-      BASE_FORWARD_CHAIN,
-      '{ type filter hook forward priority ' + DEFAULT_CHAIN_PRIORITY + '; policy accept; }'
-    ])
-
-    this.debug.log(`Base chain created: ${BASE_FORWARD_CHAIN}`)
-
-    // Add DHCP allow rules to ensure VMs can obtain IP addresses
+    // Ensure scoped ARP + DHCP allow rules exist on all base chains
     await this.addDHCPAllowRules()
   }
 
@@ -1191,43 +1184,82 @@ export class NftablesService {
       INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
       BASE_FORWARD_CHAIN
     ])
-    // Match on our scoped comment markers so a partial/legacy rule set is replaced
-    // rather than left in place.
-    if (chainOutput !== null &&
-        chainOutput.includes('infinization-dhcp-client-to-server') &&
-        chainOutput.includes('infinization-dhcp-server-to-client')) {
-      this.debug.log('Scoped DHCP allow rules already exist, skipping')
-      return
-    }
-
     try {
-      // Rule 1: Allow DHCP client -> server (DHCPDISCOVER, DHCPREQUEST), scoped to a
-      // managed TAP as the INPUT interface and the canonical client->server flow
-      // (client :68 -> server :67). A guest cannot match this by merely targeting
-      // dport 67 from an arbitrary source port.
-      await this.exec([
-        'insert', 'rule',
-        INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
-        BASE_FORWARD_CHAIN,
-        'iifname', tapWildcard,
-        'udp', 'sport', '68', 'udp', 'dport', '67', 'accept',
-        'comment', '"infinization-dhcp-client-to-server"'
-      ])
-      this.debug.log(`Added scoped DHCP client->server rule (iifname ${tapWildcard}, udp sport 68 dport 67)`)
+      const hasForwardDhcp = chainOutput !== null &&
+        chainOutput.includes('infinization-dhcp-client-to-server') &&
+        chainOutput.includes('infinization-dhcp-server-to-client')
 
-      // Rule 2: Allow DHCP server -> client (DHCPOFFER, DHCPACK), scoped to a managed
-      // TAP as the OUTPUT interface and the server->client flow (server :67 -> client :68).
-      await this.exec([
-        'insert', 'rule',
-        INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
-        BASE_FORWARD_CHAIN,
-        'oifname', tapWildcard,
-        'udp', 'sport', '67', 'udp', 'dport', '68', 'accept',
-        'comment', '"infinization-dhcp-server-to-client"'
-      ])
-      this.debug.log(`Added scoped DHCP server->client rule (oifname ${tapWildcard}, udp sport 67 dport 68)`)
+      if (!hasForwardDhcp) {
+        await this.exec([
+          'insert', 'rule',
+          INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
+          BASE_FORWARD_CHAIN,
+          'iifname', tapWildcard,
+          'udp', 'sport', '68', 'udp', 'dport', '67', 'accept',
+          'comment', '"infinization-dhcp-client-to-server"'
+        ])
+        this.debug.log(`Added scoped DHCP client->server rule (iifname ${tapWildcard}, udp sport 68 dport 67)`)
 
-      this.debug.log('Scoped DHCP allow rules added successfully')
+        await this.exec([
+          'insert', 'rule',
+          INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
+          BASE_FORWARD_CHAIN,
+          'oifname', tapWildcard,
+          'udp', 'sport', '67', 'udp', 'dport', '68', 'accept',
+          'comment', '"infinization-dhcp-server-to-client"'
+        ])
+        this.debug.log(`Added scoped DHCP server->client rule (oifname ${tapWildcard}, udp sport 67 dport 68)`)
+      }
+
+      const inputOut = await this.execProbe([
+        'list', 'chain',
+        INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
+        BASE_INPUT_CHAIN
+      ])
+      if (inputOut !== null && !inputOut.includes('infinization-arp-in')) {
+        await this.exec([
+          'insert', 'rule',
+          INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
+          BASE_INPUT_CHAIN,
+          'iifname', tapWildcard, 'ether', 'type', 'arp', 'accept',
+          'comment', '"infinization-arp-in"'
+        ])
+      }
+      if (inputOut !== null && !inputOut.includes('infinization-dhcp-in')) {
+        await this.exec([
+          'insert', 'rule',
+          INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
+          BASE_INPUT_CHAIN,
+          'iifname', tapWildcard, 'udp', 'sport', '68', 'udp', 'dport', '67', 'accept',
+          'comment', '"infinization-dhcp-in"'
+        ])
+      }
+
+      const outputOut = await this.execProbe([
+        'list', 'chain',
+        INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
+        BASE_OUTPUT_CHAIN
+      ])
+      if (outputOut !== null && !outputOut.includes('infinization-arp-out')) {
+        await this.exec([
+          'insert', 'rule',
+          INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
+          BASE_OUTPUT_CHAIN,
+          'oifname', tapWildcard, 'ether', 'type', 'arp', 'accept',
+          'comment', '"infinization-arp-out"'
+        ])
+      }
+      if (outputOut !== null && !outputOut.includes('infinization-dhcp-out')) {
+        await this.exec([
+          'insert', 'rule',
+          INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
+          BASE_OUTPUT_CHAIN,
+          'oifname', tapWildcard, 'udp', 'sport', '67', 'udp', 'dport', '68', 'accept',
+          'comment', '"infinization-dhcp-out"'
+        ])
+      }
+
+      this.debug.log('Scoped DHCP and ARP allow rules added successfully')
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error)
       // Log but don't throw - DHCP rules are best-effort
@@ -1276,6 +1308,26 @@ export class NftablesService {
       this.debug.log(`From-VM jump rule already present for chain ${chainName}, skipping`)
     }
 
+    // Ensure input/output base chains exist and attach directional north-south jumps
+    // so VM <-> gateway/internet L3 NAT traffic is filtered by the same per-VM chain.
+    const existingIn = (await this.execProbe([
+      'list', 'chain', INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME, BASE_INPUT_CHAIN
+    ])) ?? ''
+    if (!this.forwardHasJump(existingIn, 'iifname', tapDeviceName, chainName)) {
+      await this.addRuleTokens(BASE_INPUT_CHAIN, fromVmTokens).catch((err) => {
+        this.debug.log('warn', `Could not add input jump for ${chainName}: ${err instanceof Error ? err.message : String(err)}`)
+      })
+    }
+
+    const existingOut = (await this.execProbe([
+      'list', 'chain', INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME, BASE_OUTPUT_CHAIN
+    ])) ?? ''
+    if (!this.forwardHasJump(existingOut, 'oifname', tapDeviceName, chainName)) {
+      await this.addRuleTokens(BASE_OUTPUT_CHAIN, toVmTokens).catch((err) => {
+        this.debug.log('warn', `Could not add output jump for ${chainName}: ${err instanceof Error ? err.message : String(err)}`)
+      })
+    }
+
     this.debug.log(`Jump rules ensured for chain ${chainName}`)
   }
 
@@ -1315,48 +1367,42 @@ export class NftablesService {
   private async removeJumpRules (chainName: string): Promise<void> {
     this.debug.log(`Removing jump rules for chain ${chainName}`)
 
-    try {
-      // Get current rules in the forward chain
-      const output = await this.exec([
-        '-a', 'list', 'chain',
-        INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
-        BASE_FORWARD_CHAIN
-      ])
+    const escapedChain = this.escapeRegex(chainName)
+    const handleRegex = new RegExp(`jump\\s+${escapedChain}\\b[^\\n]*#\\s*handle\\s+(\\d+)`, 'g')
+    let totalRemoved = 0
 
-      // Log forward chain output for debugging
-      this.debug.log(`Forward chain output:\n${output}`)
-
-      // Find and delete rules that jump to this chain
-      // Format: ... jump vm_abc123 # handle 42 (handle is at end of line in nft -a output)
-      const escapedChain = this.escapeRegex(chainName)
-      const handleRegex = new RegExp(`jump\\s+${escapedChain}\\b[^\\n]*#\\s*handle\\s+(\\d+)`, 'g')
-      let match
-      const matches: string[] = []
-
-      while ((match = handleRegex.exec(output)) !== null) {
-        const handle = match[1]
-        matches.push(`handle ${handle}`)
-        this.debug.log(`Removing jump rule with handle ${handle}`)
-
-        await this.exec([
-          'delete', 'rule',
+    for (const baseChain of [BASE_FORWARD_CHAIN, BASE_INPUT_CHAIN, BASE_OUTPUT_CHAIN]) {
+      try {
+        const output = await this.execProbe([
+          '-a', 'list', 'chain',
           INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
-          BASE_FORWARD_CHAIN,
-          'handle', handle
+          baseChain
         ])
+        if (!output) continue
+
+        let match
+        handleRegex.lastIndex = 0
+        while ((match = handleRegex.exec(output)) !== null) {
+          const handle = match[1]
+          this.debug.log(`Removing jump rule handle ${handle} from ${baseChain}`)
+          await this.exec([
+            'delete', 'rule',
+            INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
+            baseChain,
+            'handle', handle
+          ])
+          totalRemoved++
+        }
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error)
+        this.debug.log('error', `Failed to remove jump rules from ${baseChain} for ${chainName}: ${errorMessage}`)
       }
+    }
 
-      this.debug.log(`Found ${matches.length} jump rules to remove: ${matches.join(', ')}`)
-
-      if (matches.length === 0) {
-        this.debug.log('warn', `No jump rules found for chain ${chainName} - may already be removed or regex failed`)
-      }
-
-      this.debug.log(`Jump rules removed for chain ${chainName}`)
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error)
-      // Log but don't throw - cleanup should be best-effort
-      this.debug.log('error', `Failed to remove jump rules for ${chainName}: ${errorMessage}`)
+    if (totalRemoved === 0) {
+      this.debug.log('warn', `No jump rules found for chain ${chainName} - may already be removed`)
+    } else {
+      this.debug.log(`Removed ${totalRemoved} jump rule(s) for chain ${chainName}`)
     }
   }
 

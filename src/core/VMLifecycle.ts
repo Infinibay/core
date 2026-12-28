@@ -410,6 +410,18 @@ export class VMLifecycle {
           continue
         }
 
+        if (targetFormat === 'hdi' && diskConfig.backingFile && !diskConfig.backingFile.toLowerCase().endsWith('.hdi')) {
+          // Hyperion `img create ... <backing>` reads non-HDI backing files as raw bytes;
+          // a `.qcow2` golden image must be converted into HDI rather than raw-backed.
+          this.debug.log(`Converting non-HDI backing disk ${i} to HDI: ${diskConfig.backingFile} -> ${diskPath}`)
+          await this.qemuImg.convertImage({
+            sourcePath: diskConfig.backingFile,
+            destPath: diskPath,
+            destFormat: 'hdi'
+          })
+          continue
+        }
+
         if (diskConfig.backingFile) {
           this.debug.log(`Creating disk ${i}: ${diskPath} (thin ${targetFormat} clone of ${diskConfig.backingFile})`)
         } else {
@@ -1074,9 +1086,13 @@ export class VMLifecycle {
         diskPaths = vmConfig.configuration.diskPaths
         this.debug.log(`Using stored disk paths: ${diskPaths.join(', ')}`)
       } else {
-        // Legacy single-disk VM - compute path from internalName
-        const legacyPaths = this.validator.generatePaths(vmConfig.internalName, 1)
-        diskPaths = legacyPaths.diskPaths
+        // Legacy single-disk VM - compute path from internalName, preferring existing .qcow2
+        // over default .hdi so legacy qcow2 VMs aren't silently migrated to a nonexistent .hdi path.
+        const legacyHdi = this.validator.generatePaths(vmConfig.internalName, 1, 'hdi')
+        const legacyQcow2 = this.validator.generatePaths(vmConfig.internalName, 1, 'qcow2')
+        diskPaths = (!fs.existsSync(legacyHdi.diskPaths[0]) && fs.existsSync(legacyQcow2.diskPaths[0]))
+          ? legacyQcow2.diskPaths
+          : legacyHdi.diskPaths
         this.debug.log(`Using legacy single-disk path: ${diskPaths[0]}`)
 
         // Migrate legacy VM by persisting computed disk paths to database
@@ -1207,7 +1223,7 @@ export class VMLifecycle {
       // 6. Ensure directories exist
       await this.ensureDirectories(startHypervisor)
 
-      // 7. Verify all disks exist
+      // 7. Verify all disks exist (including .hdi.data companion plane for Hyperion HDI disks)
       for (let i = 0; i < diskPaths.length; i++) {
         if (!fs.existsSync(diskPaths[i])) {
           throw new LifecycleError(
@@ -1215,6 +1231,14 @@ export class VMLifecycle {
             `Disk image ${i} not found: ${diskPaths[i]}`,
             vmId,
             { diskPath: diskPaths[i], diskIndex: i }
+          )
+        }
+        if (diskPaths[i].toLowerCase().endsWith('.hdi') && !fs.existsSync(`${diskPaths[i]}.data`)) {
+          throw new LifecycleError(
+            LifecycleErrorCode.DISK_ERROR,
+            `HDI data plane ${i} not found: ${diskPaths[i]}.data`,
+            vmId,
+            { diskPath: `${diskPaths[i]}.data`, diskIndex: i }
           )
         }
       }

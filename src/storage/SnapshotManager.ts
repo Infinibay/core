@@ -247,20 +247,28 @@ export class SnapshotManager {
       if (!fs.existsSync(snapMeta)) {
         throw new StorageError(StorageErrorCode.SNAPSHOT_NOT_FOUND, `Snapshot '${snapshotName}' not found in image ${imagePath}`, imagePath, 'hdi snapshot revert')
       }
+      const ts = Date.now()
+      const tmpMeta = `${imagePath}.revert-${ts}`
+      const snapData = path.join(snapDir, 'disk.hdi.data')
+      const hasSnapData = fs.existsSync(snapData)
+      const dataPath = `${imagePath}.data`
+      const tmpData = `${dataPath}.revert-${ts}`
       try {
-        const tmpMeta = `${imagePath}.revert-${Date.now()}`
-        await this.copyReflinkSparse(snapMeta, tmpMeta)
-        fs.renameSync(tmpMeta, imagePath)
-        const snapData = path.join(snapDir, 'disk.hdi.data')
-        if (fs.existsSync(snapData)) {
-          const dataPath = `${imagePath}.data`
-          const tmpData = `${dataPath}.revert-${Date.now()}`
+        // Copy BOTH data plane and metadata plane to temp files BEFORE renaming either
+        // onto the live paths so an ENOSPC/I/O error can never split-brain metadata & data.
+        if (hasSnapData) {
           await this.copyReflinkSparse(snapData, tmpData)
+        }
+        await this.copyReflinkSparse(snapMeta, tmpMeta)
+        if (hasSnapData) {
           fs.renameSync(tmpData, dataPath)
         }
+        fs.renameSync(tmpMeta, imagePath)
         this.debug.log(`HDI image reverted to snapshot '${snapshotName}' successfully`)
         return
       } catch (err) {
+        try { if (fs.existsSync(tmpMeta)) fs.unlinkSync(tmpMeta) } catch { /* ignore */ }
+        try { if (fs.existsSync(tmpData)) fs.unlinkSync(tmpData) } catch { /* ignore */ }
         const msg = err instanceof Error ? err.message : String(err)
         throw new StorageError(StorageErrorCode.COMMAND_FAILED, `Failed to revert HDI snapshot '${snapshotName}': ${msg}`, imagePath, 'hdi snapshot revert')
       }
