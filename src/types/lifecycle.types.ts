@@ -160,6 +160,10 @@ export interface VMCreateConfig {
   gpuMode?: GpuMode
   /** Host DRM render node path for shared GPU mode (e.g., '/dev/dri/renderD128') */
   gpuRenderNode?: string
+  /** Guaranteed minimum VRAM floor in MB for shared GPU / Helios mode */
+  gpuVramMinMb?: number
+  /** Maximum elastic VRAM burst ceiling in MB for shared GPU / Helios mode */
+  gpuVramMaxMb?: number
   /** Enable VirGL Vulkan Venus + blob resources for shared GPU mode (default: false) */
   gpuEnableVenus?: boolean
   /**

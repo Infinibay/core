@@ -473,14 +473,88 @@ export class UnattendedInstaller {
         updatedAt: new Date()
       })) ?? []
 
-      // Instantiate the manager
-      const manager = new ManagerClass(
-        this.config.username,
-        this.config.password,
-        applications as unknown as UnattendedApplication[],
-        this.config.vmId,
-        this.config.scripts ?? []
-      )
+      // Instantiate the OS-specific manager with its exact constructor signature.
+      let manager: UnattendedManagerInterface
+      switch (os) {
+        case 'windows10':
+        case 'windows11': {
+          const version = os === 'windows11' ? 11 : 10
+          const WinCtor = ManagerClass as unknown as new (
+            version: number,
+            username: string,
+            password: string,
+            productKey: string | undefined,
+            applications: UnattendedApplication[],
+            vmId?: string,
+            scripts?: ScriptExecutionConfig[],
+            enableCommandLogging?: boolean,
+            timezone?: string
+          ) => UnattendedManagerInterface & { init?: () => Promise<void> }
+          const winManager = new WinCtor(
+            version,
+            this.config.username,
+            this.config.password,
+            this.config.productKey,
+            applications as unknown as UnattendedApplication[],
+            this.config.vmId,
+            this.config.scripts ?? [],
+            true,
+            this.config.timezone ?? 'UTC'
+          )
+          if (typeof winManager.init === 'function') {
+            await winManager.init()
+          }
+          manager = winManager
+          break
+        }
+        case 'fedora': {
+          const KsCtor = ManagerClass as unknown as new (
+            username: string,
+            password: string,
+            applications: UnattendedApplication[],
+            vmId?: string,
+            locale?: string,
+            keyboard?: string,
+            timezone?: string,
+            opts?: { scripts?: ScriptExecutionConfig[] }
+          ) => UnattendedManagerInterface
+          manager = new KsCtor(
+            this.config.username,
+            this.config.password,
+            applications as unknown as UnattendedApplication[],
+            this.config.vmId,
+            this.config.locale,
+            this.config.keyboard,
+            this.config.timezone,
+            { scripts: this.config.scripts ?? [] }
+          )
+          break
+        }
+        case 'ubuntu':
+        default: {
+          const CiCtor = ManagerClass as unknown as new (
+            username: string,
+            password: string,
+            applications: UnattendedApplication[],
+            vmId?: string,
+            scripts?: ScriptExecutionConfig[],
+            opts?: { locale?: string; keyboard?: string; timezone?: string }
+          ) => UnattendedManagerInterface
+          manager = new CiCtor(
+            this.config.username,
+            this.config.password,
+            applications as unknown as UnattendedApplication[],
+            this.config.vmId,
+            this.config.scripts ?? [],
+            {
+              locale: this.config.locale,
+              keyboard: this.config.keyboard,
+              timezone: this.config.timezone
+            }
+          )
+          break
+        }
+      }
 
       this.debug.log(`Manager loaded successfully for ${os}`)
       return manager

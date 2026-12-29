@@ -80,6 +80,30 @@ describe('QemuImgService — irreversible disk ops (behaviour, no real qemu-img)
         StorageErrorCode.COMMAND_FAILED
       )
     })
+
+    it('inherits backing virtualSize (not 1024M) when creating an hdi overlay with backingFile and omitted sizeGB', async () => {
+      const fiftyGiB = 50 * 1024 * 1024 * 1024
+      jest.spyOn(svc, 'getImageInfo').mockResolvedValueOnce({
+        filename: '/base.hdi',
+        format: 'hdi',
+        virtualSize: fiftyGiB,
+        actualSize: 10 * 1024 * 1024 * 1024
+      })
+      execSpy.mockResolvedValue('')
+
+      await svc.createImage({
+        path: '/delta.hdi',
+        sizeGB: 0,
+        format: 'hdi',
+        backingFile: '/base.hdi'
+      })
+
+      expect(svc.getImageInfo).toHaveBeenCalledWith('/base.hdi')
+      const [bin, args] = execSpy.mock.calls[0] as [string, string[]]
+      expect(bin).toContain('hyperion')
+      expect(args).toEqual(['img', 'create', '/delta.hdi', 'hdi', `${50 * 1024}M`, '/base.hdi'])
+      expect(args).not.toContain('1024M')
+    })
   })
 
   describe('resizeImage (destructive: VM must be stopped)', () => {

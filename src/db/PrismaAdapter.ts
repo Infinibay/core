@@ -58,6 +58,7 @@ interface PrismaMachineRecord {
   gpuPciAddress?: string | null
   firewallRuleSetId?: string | null
   version?: number
+  updatedAt?: Date | string | null
   configuration?: PrismaMachineConfigurationRecord | null
   firewallRuleSet?: PrismaFirewallRuleSetRecord | null
   department?: PrismaDepartmentRecord | null
@@ -78,6 +79,8 @@ interface PrismaMachineConfigurationRecord {
   assignedGpuBus?: string | null
   gpuMode?: string | null
   gpuRenderNode?: string | null
+  gpuVramMinMb?: number | null
+  gpuVramMaxMb?: number | null
   // QEMU configuration fields
   bridge?: string | null
   machineType?: string | null
@@ -230,6 +233,8 @@ const MACHINE_CONFIG_SELECT = {
   assignedGpuBus: true,
   gpuMode: true,
   gpuRenderNode: true,
+  gpuVramMinMb: true,
+  gpuVramMaxMb: true,
   // QEMU configuration fields
   bridge: true,
   machineType: true,
@@ -1217,6 +1222,8 @@ export class PrismaAdapter implements DatabaseAdapter {
       assignedGpuBus: config.assignedGpuBus ?? null,
       gpuMode: config.gpuMode ?? null,
       gpuRenderNode: config.gpuRenderNode ?? null,
+      gpuVramMinMb: config.gpuVramMinMb ?? null,
+      gpuVramMaxMb: config.gpuVramMaxMb ?? null,
       // QEMU configuration fields
       bridge: config.bridge ?? null,
       machineType: config.machineType ?? null,
@@ -1303,6 +1310,7 @@ export class PrismaAdapter implements DatabaseAdapter {
       diskSizeGB: machine.diskSizeGB ?? 0,
       gpuPciAddress: machine.gpuPciAddress ?? null,
       version: machine.version ?? 1,
+      updatedAt: machine.updatedAt ?? undefined,
       configuration: machine.configuration
         ? this.mapToExtendedMachineConfiguration(machine.configuration)
         : null,

@@ -501,7 +501,8 @@ export class HyperionProcess implements VMProcessHandle {
       return true
     }
     const existingPid = parseInt(content.trim(), 10)
-    if (!isNaN(existingPid) && existingPid > 0 && sharedIsProcessAlive(existingPid)) {
+    const token = this.getIdentityToken() ?? pidfilePath
+    if (!isNaN(existingPid) && existingPid > 0 && sharedIsProcessAlive(existingPid) && pidBelongsToVM(existingPid, token)) {
       return false
     }
     try {

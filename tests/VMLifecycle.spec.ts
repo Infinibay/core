@@ -667,15 +667,16 @@ describe('VMLifecycle', () => {
       })
     }
 
-    // 'running'/'starting' with a DEAD PID is a crashed VM: the recovery branch
-    // resets the row to 'off', then the authoritative transition starts it — a
-    // fresh QEMU spawn IS expected here (not a refusal). This proves the reset
-    // path still funnels through the 'off'-gated transition.
+    // 'running' with a DEAD PID is a crashed VM; 'starting' with a DEAD PID is
+    // ONLY treated as crashed once the row is older than the 120s startup grace
+    // window AND no live pidfile exists (otherwise a concurrent start() is in
+    // progress). Both paths still funnel through the 'off'-gated transition.
     for (const status of ['running', 'starting']) {
       it(`resets a crashed '${status}' VM (dead PID) and starts it through the 'off' gate`, async () => {
+        const staleUpdatedAt = new Date(Date.now() - 180_000)
         mockPrisma.findMachineWithConfig
-          .mockResolvedValueOnce(makeVmRow({ status }))           // initial read
-          .mockResolvedValue(makeVmRow({ status: 'off' }))        // re-read after reset
+          .mockResolvedValueOnce(makeVmRow({ status, updatedAt: staleUpdatedAt })) // initial read
+          .mockResolvedValue(makeVmRow({ status: 'off' }))                       // re-read after reset
         ;(lifecycle as any).isProcessAlive.mockReturnValue(false)
         await lifecycle.start(testVmId)
         // After reset to 'off', the authoritative transition runs and QEMU spawns.
@@ -685,6 +686,46 @@ describe('VMLifecycle', () => {
         expect(mockQemuProcess.start).toHaveBeenCalled()
       })
     }
+
+    it("REFUSES concurrent start() when status is 'starting' and updatedAt is recent (< 120s)", async () => {
+      mockPrisma.findMachineWithConfig.mockResolvedValueOnce(
+        makeVmRow({ status: 'starting', updatedAt: new Date(Date.now() - 5_000) })
+      )
+      ;(lifecycle as any).isProcessAlive.mockReturnValue(false)
+
+      await expect(lifecycle.start(testVmId)).rejects.toMatchObject({
+        code: LifecycleErrorCode.CONCURRENT_MODIFICATION
+      })
+      expect(mockPrisma.updateMachineStatus).not.toHaveBeenCalled()
+      expect(mockQemuProcess.start).not.toHaveBeenCalled()
+    })
+
+    it("REFUSES concurrent start() when status is 'starting' >120s old BUT a live pidfile exists", async () => {
+      const staleUpdatedAt = new Date(Date.now() - 180_000)
+      mockPrisma.findMachineWithConfig.mockResolvedValueOnce(
+        makeVmRow({
+          status: 'starting',
+          updatedAt: staleUpdatedAt,
+          configuration: {
+            qmpSocketPath: '/var/run/qemu/vm-test123.sock',
+            qemuPid: null,
+            tapDeviceName: testTapDevice,
+            diskPaths: ['/var/lib/infinibay/disks/vm-test123.qcow2']
+          }
+        })
+      )
+      // Simulate a live pidfile for the VM even though DB qemuPid is null
+      fs.existsSync = jest.fn((p: string) => typeof p === 'string' && (p.endsWith('.qcow2') || p.endsWith('.pid')))
+      fs.readFileSync = jest.fn().mockReturnValue('42424\n')
+      ;(lifecycle as any).isProcessAlive.mockImplementation((pid: number) => pid === 42424)
+      ;(lifecycle as any).pidBelongsToVM.mockReturnValue(true)
+
+      await expect(lifecycle.start(testVmId)).rejects.toMatchObject({
+        code: LifecycleErrorCode.CONCURRENT_MODIFICATION
+      })
+      expect(mockPrisma.updateMachineStatus).not.toHaveBeenCalled()
+      expect(mockQemuProcess.start).not.toHaveBeenCalled()
+    })
 
     it("throws INVALID_STATE for a disk-op marker ('backing_up')", async () => {
       mockPrisma.findMachineWithConfig.mockResolvedValue(makeVmRow({ status: 'backing_up' }))
@@ -910,6 +951,152 @@ describe('VMLifecycle', () => {
           sizeGB: 50
         })
       )
+    })
+  })
+
+  describe('audit P0/P1 regressions (vsock, destroyResources, control client, Helios VRAM)', () => {
+    it('attaches deterministic virtio-vsock unconditionally on non-GPU QEMU VMs', async () => {
+      const buildSpy = jest.spyOn(lifecycle as any, 'buildQemuCommand')
+      await lifecycle.create(makeCreateConfig({
+        hypervisor: 'qemu',
+        gpuMode: 'none'
+      }))
+
+      expect(buildSpy).toHaveBeenCalled()
+      const builder = buildSpy.mock.results[buildSpy.mock.results.length - 1].value
+      const built = builder.build()
+      const joined = built.join(' ')
+      expect(joined).toMatch(/vhost-vsock-pci,.*guest-cid=\d+/)
+      buildSpy.mockRestore()
+    })
+
+    it('attaches deterministic virtio-vsock unconditionally on non-GPU Hyperion VMs', () => {
+      const builder = (lifecycle as any).buildHyperionSpec(
+        makeCreateConfig({ hypervisor: 'hyperion', gpuMode: 'none' }),
+        ['/var/lib/infinibay/disks/vm-test123.hdi'],
+        '52:54:00:11:22:33',
+        testTapDevice,
+        '/var/run/hyperion/vm-test123.ctl',
+        '/var/run/hyperion/vm-test123.pid'
+      )
+      const spec = builder.buildSpec()
+      expect(spec.vsock).toBeDefined()
+      expect(spec.vsock.cid).toBeGreaterThanOrEqual(3)
+    })
+
+    it('detects HyperionCtlClient vs QMPClient from control socket extension (.ctl vs .sock)', () => {
+      const ctlClient = (lifecycle as any).createControlClient('/var/run/hyperion/vm-1.ctl')
+      const qmpClient = (lifecycle as any).createControlClient('/var/run/qemu/vm-1.sock')
+      expect(ctlClient.constructor.name).toBe('HyperionCtlClient')
+      expect(qmpClient.constructor.name).not.toBe('HyperionCtlClient')
+    })
+
+    it('destroyResources() calls stop() when DB status is deleting even with null DB qemuPid', async () => {
+      mockPrisma.findMachineWithConfig.mockResolvedValue(makeVmRow({
+        status: 'deleting',
+        configuration: {
+          qmpSocketPath: '/var/run/hyperion/vm-test123.ctl',
+          qemuPid: null,
+          tapDeviceName: testTapDevice,
+          diskPaths: ['/var/lib/infinibay/disks/vm-test123.hdi']
+        }
+      }))
+      const stopSpy = jest.spyOn(lifecycle, 'stop').mockResolvedValue({
+        success: true,
+        vmId: testVmId
+      } as any)
+
+      await lifecycle.destroyResources(testVmId)
+
+      expect(stopSpy).toHaveBeenCalledWith(testVmId, expect.objectContaining({ force: true }))
+      stopSpy.mockRestore()
+    })
+
+    it('destroyResources() detaches EventHandler and deregisters Helios even when VM is already off', async () => {
+      mockPrisma.findMachineWithConfig.mockResolvedValue(makeVmRow({
+        status: 'off',
+        configuration: {
+          qmpSocketPath: '/var/run/hyperion/vm-test123.ctl',
+          qemuPid: null,
+          tapDeviceName: testTapDevice,
+          diskPaths: ['/var/lib/infinibay/disks/vm-test123.hdi']
+        }
+      }))
+      ;(lifecycle as any).isProcessAlive.mockReturnValue(false)
+      const heliosEnabledSpy = jest.spyOn(lifecycle as any, 'isHeliosEnabled').mockReturnValue(true)
+      const deregSpy = jest.spyOn(lifecycle as any, 'deregisterVmFromHeliosHost').mockResolvedValue(undefined)
+
+      await lifecycle.destroyResources(testVmId)
+
+      expect(mockEventHandler.detachFromVM).toHaveBeenCalledWith(testVmId)
+      expect(deregSpy).toHaveBeenCalledWith(testVmId, expect.any(String))
+      deregSpy.mockRestore()
+      heliosEnabledSpy.mockRestore()
+    })
+
+    it('forwards VM gpuVramMinMb, gpuVramMaxMb, and gpuRenderNode into registerVmWithHeliosHost', async () => {
+      const heliosEnabledSpy = jest.spyOn(lifecycle as any, 'isHeliosEnabled').mockReturnValue(true)
+      const shmPrepSpy = jest.spyOn(lifecycle as any, 'prepareHeliosShmFile').mockReturnValue(undefined)
+      const regSpy = jest.spyOn(lifecycle as any, 'registerVmWithHeliosHost').mockResolvedValue(undefined)
+      try {
+        await lifecycle.create(makeCreateConfig({
+          hypervisor: 'qemu',
+          gpuMode: 'shared',
+          gpuRenderNode: 'renderD129',
+          gpuVramMinMb: 1024,
+          gpuVramMaxMb: 4096
+        }))
+
+        expect(regSpy).toHaveBeenCalledWith(
+          testVmId,
+          testInternalName,
+          expect.any(String),
+          expect.any(Number),
+          expect.any(Number),
+          expect.objectContaining({
+            vramMinMb: 1024,
+            vramMaxMb: 4096,
+            renderNode: 'renderD129'
+          })
+        )
+      } finally {
+        regSpy.mockRestore()
+        shmPrepSpy.mockRestore()
+        heliosEnabledSpy.mockRestore()
+      }
+    })
+
+    it('registerVmWithHeliosHost sends resolved pci_bus without hardcoding gpu_index: 0', async () => {
+      const origFetch = global.fetch
+      const readlinkSpy = jest.spyOn(fs, 'readlinkSync').mockImplementation((p: any) => {
+        if (String(p) === '/sys/class/drm/renderD129/device') {
+          return '../../../0000:41:00.0'
+        }
+        throw new Error('ENOENT')
+      })
+      let capturedBody: Record<string, unknown> | undefined
+      global.fetch = jest.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+        capturedBody = JSON.parse(String(init?.body ?? '{}'))
+        return { ok: true, status: 200 }
+      }) as any
+      try {
+        await (lifecycle as any).registerVmWithHeliosHost(
+          testVmId,
+          testInternalName,
+          '/dev/shm/helios/test.shm',
+          512,
+          1234,
+          { vramMinMb: 1024, vramMaxMb: 4096, renderNode: '/dev/dri/renderD129' }
+        )
+        expect(capturedBody).toBeDefined()
+        expect(capturedBody?.pci_bus).toBe('0000:41:00.0')
+        expect(capturedBody?.gpu_index).toBeUndefined()
+        expect(capturedBody?.vram_soft_mb).toBe(1024)
+        expect(capturedBody?.vram_hard_mb).toBe(4096)
+      } finally {
+        global.fetch = origFetch
+        readlinkSpy.mockRestore()
+      }
     })
   })
 })

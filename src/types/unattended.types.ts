@@ -160,6 +160,8 @@ export interface UnattendedInstallConfig {
   scripts?: ScriptExecutionConfig[]
   /** System locale (e.g., 'en_US', 'es_ES') */
   locale?: string
+  /** Keyboard layout (e.g., 'us', 'es', 'de') */
+  keyboard?: string
   /** System timezone (e.g., 'UTC', 'America/New_York', 'Pacific Standard Time') */
   timezone?: string
   /** System hostname (auto-generated if not provided) */

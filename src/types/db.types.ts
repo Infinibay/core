@@ -114,6 +114,10 @@ export interface MachineConfigUpdate {
   gpuMode?: string | null
   /** Host DRM render node path for shared GPU mode */
   gpuRenderNode?: string | null
+  /** Guaranteed minimum GPU VRAM in MB for shared GPU mode */
+  gpuVramMinMb?: number | null
+  /** Maximum elastic GPU VRAM burst in MB for shared GPU mode */
+  gpuVramMaxMb?: number | null
   // QEMU configuration fields
   /** Network bridge name (e.g., 'virbr0') */
   bridge?: string | null
@@ -253,6 +257,10 @@ export interface ExtendedMachineConfigurationRecord extends MachineConfiguration
   gpuMode?: string | null
   /** Host DRM render node path for shared GPU mode */
   gpuRenderNode?: string | null
+  /** Guaranteed minimum GPU VRAM in MB for shared GPU mode */
+  gpuVramMinMb?: number | null
+  /** Maximum elastic GPU VRAM burst in MB for shared GPU mode */
+  gpuVramMaxMb?: number | null
   // QEMU configuration fields
   /** Network bridge name (e.g., 'virbr0') */
   bridge: string | null
@@ -326,6 +334,8 @@ export interface VMConfigRecord extends MachineRecord {
   department: DepartmentRecord | null
   /** Optimistic locking version number */
   version: number
+  /** Last update timestamp (used to detect stale 'starting' rows vs live concurrent starts) */
+  updatedAt?: Date | string | null
 }
 
 // =============================================================================

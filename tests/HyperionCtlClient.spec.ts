@@ -89,9 +89,17 @@ describe('HyperionCtlClient (real AF_UNIX NDJSON)', () => {
             case 'vm.shm_info':
               reply({
                 shm_devices: [
-                  { id: 'shm0', path: '/dev/shm/helios/vm-test.shm', size_bytes: 1073741824, enabled: true }
+                  {
+                    id: 'shm0',
+                    path: '/dev/shm/helios/vm-test.shm',
+                    ctrl_gpa: 0xfe000000,
+                    shm_gpa: 0x100000000,
+                    size_bytes: 1073741824,
+                    mapped: true
+                  }
                 ],
-                vsock_cid: 420
+                vsock_cid: 420,
+                vsock_present: true
               })
               break
             case 'vm.fail_op':
@@ -159,8 +167,16 @@ describe('HyperionCtlClient (real AF_UNIX NDJSON)', () => {
 
     const shm = await client.shmInfo()
     expect(shm.vsock_cid).toBe(420)
+    expect(shm.vsock_present).toBe(true)
     expect(shm.shm_devices).toEqual([
-      { id: 'shm0', path: '/dev/shm/helios/vm-test.shm', size_bytes: 1073741824, enabled: true }
+      {
+        id: 'shm0',
+        path: '/dev/shm/helios/vm-test.shm',
+        ctrl_gpa: 0xfe000000,
+        shm_gpa: 0x100000000,
+        size_bytes: 1073741824,
+        mapped: true
+      }
     ])
 
     await client.setDisplaySize(1280, 720)
@@ -245,5 +261,22 @@ describe('HyperionCtlClient (real AF_UNIX NDJSON)', () => {
     await client.disconnect()
     expect(Date.now() - start).toBeLessThan(1000)
     expect(client.isConnected()).toBe(false)
+  })
+
+  it('maps legacy QEMU CD-ROM device names (ide1-cd0, ide0-cd0) to cdrom0 on eject()', async () => {
+    const client = new HyperionCtlClient(sockPath, { connectTimeout: 2000, commandTimeout: 2000 })
+    await client.connect()
+
+    await client.eject('ide1-cd0', true)
+    await client.eject('ide0-cd0', false)
+    await client.eject('cdrom1', true)
+
+    const ejectReqs = receivedRequests.filter((r) => r.op === 'vm.media_eject')
+    expect(ejectReqs).toHaveLength(3)
+    expect(ejectReqs[0]).toMatchObject({ device: 'cdrom0', force: true })
+    expect(ejectReqs[1]).toMatchObject({ device: 'cdrom0', force: false })
+    expect(ejectReqs[2]).toMatchObject({ device: 'cdrom1', force: true })
+
+    await client.disconnect()
   })
 })

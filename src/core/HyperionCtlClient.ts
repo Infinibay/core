@@ -92,7 +92,11 @@ export interface HyperionFramebufferInfo {
 export interface HyperionShmDeviceInfo {
   id: string
   path: string
+  ctrl_gpa?: number
+  shm_gpa?: number
   size_bytes?: number
+  mapped?: boolean
+  /** @deprecated Use `shm_gpa` */
   bar2_gpa?: number
   enabled?: boolean
 }
@@ -100,6 +104,7 @@ export interface HyperionShmDeviceInfo {
 export interface HyperionShmInfo {
   shm_devices: HyperionShmDeviceInfo[]
   vsock_cid: number
+  vsock_present?: boolean
 }
 
 export interface HyperionHelloInfo {
@@ -430,7 +435,9 @@ export class HyperionCtlClient extends EventEmitter implements VMControlClient {
   }
 
   public async eject (device: string, force?: boolean): Promise<void> {
-    const args: Record<string, unknown> = { device }
+    // Map legacy QEMU IDE CD-ROM device names to Hyperion's canonical 'cdrom0'.
+    const mappedDevice = (device === 'ide1-cd0' || device === 'ide0-cd0') ? 'cdrom0' : device
+    const args: Record<string, unknown> = { device: mappedDevice }
     if (force !== undefined) {
       args.force = force
     }

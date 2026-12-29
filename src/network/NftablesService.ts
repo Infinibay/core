@@ -544,6 +544,11 @@ export class NftablesService {
    * so it cannot disturb VM filtering. Invalid IPs/ports are dropped defensively.
    */
   async ensureUnderlayIngressFilter (peerHostIps: string[], ports: number[]): Promise<void> {
+    return this.chainLock.runExclusive('__underlay_ingress__', () =>
+      this.ensureUnderlayIngressFilterUnlocked(peerHostIps, ports))
+  }
+
+  private async ensureUnderlayIngressFilterUnlocked (peerHostIps: string[], ports: number[]): Promise<void> {
     const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
     const validIp = (ip: string): boolean => {
       const m = IPV4.exec(ip)
@@ -625,19 +630,23 @@ export class NftablesService {
       // This stops new packets from being directed to the VM chain
       await this.removeJumpRules(chainName)
 
-      // Step 1b: Verify jump rules were actually removed
-      const verifyOutput = await this.exec([
-        '-a', 'list', 'chain',
-        INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
-        BASE_FORWARD_CHAIN
-      ])
-
+      // Step 1b: Verify jump rules were actually removed across all three base chains
       const escapedChain = this.escapeRegex(chainName)
       const verifyRegex = new RegExp(`jump\\s+${escapedChain}\\b`, 'g')
-      const remainingJumps = verifyOutput.match(verifyRegex)
+      let totalRemainingJumps = 0
+      for (const baseChain of [BASE_FORWARD_CHAIN, BASE_INPUT_CHAIN, BASE_OUTPUT_CHAIN]) {
+        const verifyOutput = await this.execProbe([
+          '-a', 'list', 'chain',
+          INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
+          baseChain
+        ])
+        if (!verifyOutput) continue
+        const matches = verifyOutput.match(verifyRegex)
+        if (matches) totalRemainingJumps += matches.length
+      }
 
-      if (remainingJumps && remainingJumps.length > 0) {
-        this.debug.log('warn', `Found ${remainingJumps.length} remaining jump rules for ${chainName} after removal attempt`)
+      if (totalRemainingJumps > 0) {
+        this.debug.log('warn', `Found ${totalRemainingJumps} remaining jump rules for ${chainName} after removal attempt`)
         // Try one more time to remove them
         await this.removeJumpRules(chainName)
       }
@@ -698,25 +707,28 @@ export class NftablesService {
       if (errorMessage.includes('Device or resource busy')) {
         this.debug.log('warn', `Attempting manual cleanup for busy chain ${chainName}`)
         try {
-          // List all rules in forward chain and manually delete any remaining jumps
-          const output = await this.exec([
-            '-a', 'list', 'chain',
-            INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
-            BASE_FORWARD_CHAIN
-          ])
-
+          // List all rules across all three base chains and manually delete any remaining jumps
           const escapedChain = this.escapeRegex(chainName)
           const handleRegex = new RegExp(`jump\\s+${escapedChain}\\b[^\\n]*#\\s*handle\\s+(\\d+)`, 'g')
-          let match
-          while ((match = handleRegex.exec(output)) !== null) {
-            const handle = match[1]
-            this.debug.log(`Manually removing orphaned jump rule handle ${handle}`)
-            await this.exec([
-              'delete', 'rule',
+          for (const baseChain of [BASE_FORWARD_CHAIN, BASE_INPUT_CHAIN, BASE_OUTPUT_CHAIN]) {
+            const output = await this.execProbe([
+              '-a', 'list', 'chain',
               INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
-              BASE_FORWARD_CHAIN,
-              'handle', handle
+              baseChain
             ])
+            if (!output) continue
+            handleRegex.lastIndex = 0
+            let match
+            while ((match = handleRegex.exec(output)) !== null) {
+              const handle = match[1]
+              this.debug.log(`Manually removing orphaned jump rule handle ${handle} from ${baseChain}`)
+              await this.exec([
+                'delete', 'rule',
+                INFINIZATION_TABLE_FAMILY, INFINIZATION_TABLE_NAME,
+                baseChain,
+                'handle', handle
+              ])
+            }
           }
 
           // Wait and try delete again
@@ -983,54 +995,56 @@ export class NftablesService {
     defaultAction: FirewallDefaultAction = 'drop'
   ): Promise<{ changed: boolean; result?: FirewallApplyResult }> {
     this.assertValidTapDeviceName(tapDeviceName)
-    // Resolve host bridge-conntrack capability BEFORE hashing (audit MF-5) so the hash
-    // reflects whether the established/related rule will actually be folded in. Without
-    // this, an instance that never called initialize() would hash WITH the ct-state rule
-    // (support still null) while applyRules() — having run the probe — omits it in
-    // degraded mode, so the cached hash would never match and we'd re-apply every time.
-    // The probe is memoized process-wide, so this is a no-op after the first call.
-    await this.ensureBridgeConntrackSupport()
-
-    // Compute hash of the merged rules (including default established/related rule),
-    // the TAP device name, AND the terminal posture — changing any of them must
-    // invalidate the cache.
-    const mergedRules = this.mergeRules(departmentRules, vmRules)
-    // Mirror applyRulesUnlocked: only fold in the established/related rule when bridge
-    // conntrack is available, so the cache hash matches the effective applied ruleset
-    // (audit L94 degraded mode). Reads the SHARED static flag (audit MF-5).
-    if (NftablesService.bridgeConntrackSupported !== false) {
-      mergedRules.push(this.getDefaultEstablishedRule())
-    }
     const chainName = generateVMChainName(vmId)
-    const newHash = this.hashRules(mergedRules, tapDeviceName, defaultAction)
-    const cachedHash = NftablesService.ruleHashCache.get(chainName)
+    return this.chainLock.runExclusive(chainName, async () => {
+      // Resolve host bridge-conntrack capability BEFORE hashing (audit MF-5) so the hash
+      // reflects whether the established/related rule will actually be folded in. Without
+      // this, an instance that never called initialize() would hash WITH the ct-state rule
+      // (support still null) while applyRules() — having run the probe — omits it in
+      // degraded mode, so the cached hash would never match and we'd re-apply every time.
+      // The probe is memoized process-wide, so this is a no-op after the first call.
+      await this.ensureBridgeConntrackSupport()
 
-    if (cachedHash === newHash) {
-      // FAIL-CLOSED (audit L86): never trust the in-memory hash over a vanished kernel
-      // chain. If the chain was deleted/recreated-empty out from under us (e.g. a
-      // restart that recreated an empty chain via ensureVMChain), honoring the cache
-      // hit would skip the re-apply and boot the VM WITHOUT its terminal drop. Only
-      // honor the hit when the chain genuinely exists in the kernel; otherwise fall
-      // through and re-write the full ruleset (terminal drop included).
-      if (await this.chainExists(chainName)) {
-        this.debug.log(`Rules unchanged for VM ${vmId} (hash: ${newHash.substring(0, 8)}...), skipping apply`)
-        return { changed: false }
+      // Compute hash of the merged rules (including default established/related rule),
+      // the TAP device name, AND the terminal posture — changing any of them must
+      // invalidate the cache.
+      const mergedRules = this.mergeRules(departmentRules, vmRules)
+      // Mirror applyRulesUnlocked: only fold in the established/related rule when bridge
+      // conntrack is available, so the cache hash matches the effective applied ruleset
+      // (audit L94 degraded mode). Reads the SHARED static flag (audit MF-5).
+      if (NftablesService.bridgeConntrackSupported !== false) {
+        mergedRules.push(this.getDefaultEstablishedRule())
       }
-      this.debug.log('warn', `Cache hit for VM ${vmId} but chain ${chainName} is missing from the kernel — forcing re-apply (fail-closed)`)
-    }
+      const newHash = this.hashRules(mergedRules, tapDeviceName, defaultAction)
+      const cachedHash = NftablesService.ruleHashCache.get(chainName)
 
-    this.debug.log(`Rules changed for VM ${vmId} (old: ${cachedHash?.substring(0, 8) ?? 'none'}..., new: ${newHash.substring(0, 8)}...), applying`)
+      if (cachedHash === newHash) {
+        // FAIL-CLOSED (audit L86): never trust the in-memory hash over a vanished kernel
+        // chain. If the chain was deleted/recreated-empty out from under us (e.g. a
+        // restart that recreated an empty chain via ensureVMChain), honoring the cache
+        // hit would skip the re-apply and boot the VM WITHOUT its terminal drop. Only
+        // honor the hit when the chain genuinely exists in the kernel; otherwise fall
+        // through and re-write the full ruleset (terminal drop included).
+        if (await this.chainExists(chainName)) {
+          this.debug.log(`Rules unchanged for VM ${vmId} (hash: ${newHash.substring(0, 8)}...), skipping apply`)
+          return { changed: false }
+        }
+        this.debug.log('warn', `Cache hit for VM ${vmId} but chain ${chainName} is missing from the kernel — forcing re-apply (fail-closed)`)
+      }
 
-    // Apply the rules
-    const result = await this.applyRules(vmId, tapDeviceName, departmentRules, vmRules, defaultAction)
+      this.debug.log(`Rules changed for VM ${vmId} (old: ${cachedHash?.substring(0, 8) ?? 'none'}..., new: ${newHash.substring(0, 8)}...), applying`)
 
-    // Update cache only on successful apply
-    if (result.failedRules === 0) {
-      NftablesService.ruleHashCache.set(chainName, newHash)
-      this.debug.log(`Rules hash cached for VM ${vmId}`)
-    }
+      // Apply the rules using the unlocked helper since we already hold chainLock.
+      const result = await this.applyRulesUnlocked(vmId, tapDeviceName, departmentRules, vmRules, defaultAction)
 
-    return { changed: true, result }
+      // Update cache only on successful apply
+      if (result.failedRules === 0) {
+        NftablesService.ruleHashCache.set(chainName, newHash)
+        this.debug.log(`Rules hash cached for VM ${vmId}`)
+      }
+
+      return { changed: true, result }
+    })
   }
 
   /**
@@ -1452,20 +1466,40 @@ export class NftablesService {
     // Find VM rules that override department rules
     const overridingRules = vmRules.filter(r => r.overridesDept)
 
-    // Filter out department rules that are overridden. A department rule is
+    // Filter/split department rules that are overridden. A department rule is
     // overridden only by a VM rule (overridesDept=true) that targets the SAME
-    // traffic — full tuple: protocol + direction + port ranges + IPs. The old
-    // check matched on (direction, protocol) alone, so a VM override for a single
-    // port (e.g. tcp/443 IN) silently suppressed EVERY department tcp/IN rule
-    // (including, say, "block tcp/23 telnet"), defeating department policy.
-    const filteredDeptRules = departmentRules.filter(deptRule => {
-      const overriddenBy = overridingRules.find(vmRule => this.rulesTargetSameTraffic(vmRule, deptRule))
-      if (overriddenBy) {
-        this.debug.log(`Department rule "${deptRule.name}" overridden by VM rule "${overriddenBy.name}" (same traffic)`)
-        return false
+    // traffic — full tuple: protocol + direction + port ranges + IPs.
+    // When a single-direction VM rule (IN or OUT) overrides a department INOUT rule,
+    // split the INOUT rule so the opposite direction remains enforced instead of
+    // dropping both directions.
+    const filteredDeptRules: FirewallRuleInput[] = []
+    for (const deptRule of departmentRules) {
+      const matchingOverrides = overridingRules.filter(vmRule => this.rulesTargetSameTraffic(vmRule, deptRule))
+      if (matchingOverrides.length === 0) {
+        filteredDeptRules.push(deptRule)
+        continue
       }
-      return true
-    })
+
+      if (deptRule.direction === 'INOUT') {
+        const overridesInout = matchingOverrides.some(r => r.direction === 'INOUT')
+        const overridesIn = overridesInout || matchingOverrides.some(r => r.direction === 'IN')
+        const overridesOut = overridesInout || matchingOverrides.some(r => r.direction === 'OUT')
+
+        if (overridesIn && overridesOut) {
+          this.debug.log(`Department INOUT rule "${deptRule.name}" fully overridden by VM rule(s)`)
+        } else if (overridesIn) {
+          this.debug.log(`Department INOUT rule "${deptRule.name}" overridden on IN; keeping OUT direction`)
+          filteredDeptRules.push({ ...deptRule, direction: 'OUT' })
+        } else if (overridesOut) {
+          this.debug.log(`Department INOUT rule "${deptRule.name}" overridden on OUT; keeping IN direction`)
+          filteredDeptRules.push({ ...deptRule, direction: 'IN' })
+        } else {
+          filteredDeptRules.push(deptRule)
+        }
+      } else {
+        this.debug.log(`Department rule "${deptRule.name}" overridden by VM rule "${matchingOverrides[0].name}" (same traffic)`)
+      }
+    }
 
     // Combine and sort by priority (lower number = higher priority in evaluation order)
     // This sorting is critical: rules with lower priority numbers are added to the chain first

@@ -118,7 +118,21 @@ export class QemuImgService {
           'hyperion img create'
         )
       }
-      const sizeMiB = Math.max(1, Math.trunc((sizeGB || 1) * 1024))
+      let sizeMiB: number
+      if (backingFile && (!Number.isFinite(sizeGB) || !sizeGB || sizeGB <= 0)) {
+        const backingInfo = await this.getImageInfo(backingFile)
+        if (!backingInfo.virtualSize || backingInfo.virtualSize <= 0) {
+          throw new StorageError(
+            StorageErrorCode.INVALID_SIZE,
+            `Unable to determine virtual size of backing file: ${backingFile}`,
+            path,
+            'hyperion img create'
+          )
+        }
+        sizeMiB = Math.max(1, Math.ceil(backingInfo.virtualSize / (1024 * 1024)))
+      } else {
+        sizeMiB = Math.max(1, Math.trunc(sizeGB * 1024))
+      }
       const hdiArgs = ['img', 'create', path, 'hdi', `${sizeMiB}M`]
       if (backingFile) {
         hdiArgs.push(backingFile)

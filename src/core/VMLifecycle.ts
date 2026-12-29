@@ -621,7 +621,12 @@ export class VMLifecycle {
               config.internalName,
               heliosConfig.shmPath,
               heliosConfig.sizeMB,
-              heliosConfig.vsockCid
+              heliosConfig.vsockCid,
+              {
+                vramMinMb: config.gpuVramMinMb,
+                vramMaxMb: config.gpuVramMaxMb,
+                renderNode: config.gpuRenderNode
+              }
             )
             resources.heliosRegisteredVmId = vmId
           }
@@ -933,11 +938,11 @@ export class VMLifecycle {
         this.debug.log(`VM ${vmId} was marked running but process dead, resetting (TAP preserved)`)
       }
 
-      // 2b. Recover from a stale 'starting' left by a previous crash. A successful
-      // start never leaves the row in 'starting' once it returns, so reaching here
-      // in 'starting' means the prior attempt died. Adopt a still-live QEMU as
-      // running; otherwise reset to 'off' so the transition below can proceed
-      // instead of dead-ending on the orphan-pidfile check.
+      // 2b. Recover from a stale 'starting' left by a previous crash, while FAILING
+      // CLOSED against a concurrent in-flight start(). Only reset 'starting' -> 'off'
+      // when updatedAt is older than 120s AND no live pidfile exists for this VM;
+      // otherwise throw CONCURRENT_MODIFICATION so two simultaneous starts can never
+      // both clear the lock and spawn duplicate hypervisor processes.
       if (initialVmConfig.status === 'starting') {
         const stalePid = initialVmConfig.configuration?.qemuPid
         // Same identity gate as the 'running' branch: only adopt a still-live QEMU
@@ -948,9 +953,28 @@ export class VMLifecycle {
           this.debug.log(`VM ${vmId} was stale 'starting' but PID ${stalePid} is alive -> 'running'`)
           return { success: true, message: `VM ${vmId} is already running`, vmId, timestamp }
         }
-        await this.prisma.updateMachineStatus(vmId, 'off')
-        await this.prisma.clearVolatileMachineConfiguration(vmId)
-        this.debug.log(`VM ${vmId} was stale 'starting' with no live PID, resetting to 'off' (TAP preserved)`)
+        const livePidfilePid = initialVmConfig.internalName
+          ? this.recoverStalePidFromPidfile(initialVmConfig.internalName)
+          : null
+        const STALE_STARTING_TIMEOUT_MS = 120_000
+        const updatedAtMs = initialVmConfig.updatedAt
+          ? new Date(initialVmConfig.updatedAt).getTime()
+          : NaN
+        const isStaleStarting =
+          Number.isFinite(updatedAtMs) && (Date.now() - updatedAtMs) > STALE_STARTING_TIMEOUT_MS
+        if (isStaleStarting && livePidfilePid === null) {
+          await this.prisma.updateMachineStatus(vmId, 'off')
+          await this.prisma.clearVolatileMachineConfiguration(vmId)
+          this.debug.log(`VM ${vmId} was stale 'starting' (>120s old, no live PID), resetting to 'off' (TAP preserved)`)
+        } else {
+          this.debug.log('warn', `VM ${vmId} start refused: VM is already starting (concurrent start or live pidfile=${livePidfilePid ?? 'none'})`)
+          throw new LifecycleError(
+            LifecycleErrorCode.CONCURRENT_MODIFICATION,
+            `VM ${vmId} is already starting (concurrent start in progress)`,
+            vmId,
+            { currentStatus: initialVmConfig.status, livePidfilePid }
+          )
+        }
       }
 
       // Self-heal stale 'suspended', 'stopped', 'degraded', or 'crashed' rows
@@ -1466,7 +1490,12 @@ export class VMLifecycle {
           vmConfig.internalName,
           heliosCfg.shmPath,
           heliosCfg.sizeMB,
-          heliosCfg.vsockCid
+          heliosCfg.vsockCid,
+          {
+            vramMinMb: vmConfig.configuration?.gpuVramMinMb,
+            vramMaxMb: vmConfig.configuration?.gpuVramMaxMb,
+            renderNode: vmConfig.configuration?.gpuRenderNode
+          }
         )
         resources.heliosRegisteredVmId = vmId
         qemuBuildConfig.helios = heliosCfg
@@ -1869,9 +1898,9 @@ export class VMLifecycle {
             // No existing connection, create a new one
             this.debug.log('info', `No existing control connection for VM ${vmId}, creating new connection`)
             try {
-              const qmpClient: VMControlClient = this.resolveHypervisor() === 'hyperion'
-                ? new HyperionCtlClient(qmpSocketPath, { connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT })
-                : new QMPClient(qmpSocketPath, { connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT })
+              const qmpClient: VMControlClient = this.createControlClient(qmpSocketPath, {
+                connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT
+              })
 
               try {
                 await qmpClient.connect()
@@ -1982,25 +2011,8 @@ export class VMLifecycle {
         await this.deregisterVmFromHeliosHost(vmId, heliosShmCandidate)
       }
 
-      // Clean up Hyperion runtime artifacts (spec JSON, ctl socket, + HFB0 framebuffer) if present
-      if (vmConfig.internalName) {
-        const specCandidate = path.join(this.pidfileDir, `${vmConfig.internalName}.spec.json`)
-        if (fs.existsSync(specCandidate)) {
-          this.safeUnlinkSocketOrFile(specCandidate, 'Hyperion spec file')
-        }
-        const ctlCandidate = path.join(this.hyperionRunDir ?? getHyperionRunDir(), `${vmConfig.internalName}.ctl`)
-        if (fs.existsSync(ctlCandidate)) {
-          this.safeUnlinkSocketOrFile(ctlCandidate, 'HyperionCtl socket')
-        }
-      }
-      const fbCandidate = path.join(getHyperionFbDir(), `${vmId}.fb`)
-      if (fs.existsSync(fbCandidate)) {
-        this.safeUnlinkSocketOrFile(fbCandidate, 'Hyperion framebuffer')
-      }
-      const audioCandidate = path.join(getHyperionFbDir(), `${vmId}.audio`)
-      if (fs.existsSync(audioCandidate)) {
-        this.safeUnlinkSocketOrFile(audioCandidate, 'Hyperion audio SHM')
-      }
+      // Clean up Hyperion runtime artifacts (spec JSON, ctl socket, + HFB0 framebuffer/audio SHM) if present
+      this.cleanupHyperionRuntimeFiles(vmId, vmConfig.internalName)
 
       // Cleanup empty cgroup scopes if CPU pinning was used
       // Note: Scopes are named by PID, so we do opportunistic cleanup of any empty scopes
@@ -2066,25 +2078,31 @@ export class VMLifecycle {
         }
       }
 
-      // Stop VM if running.
+      // Stop VM if running, deleting (MachineLifecycleService flips status to 'deleting'
+      // before invoking destroyResources), or if a live DB PID or pidfile process exists.
       // RE-ENTRANCY: keep this at the lifecycle level (this.stop). The facade
       // (Infinization.destroyVM) already holds the per-vmId mutex; calling the
       // facade stopVM here would re-acquire the same key and self-deadlock.
-      if (vmConfig.status === 'running') {
-        this.debug.log(`VM ${vmId} is running, stopping first`)
+      const dbPid = vmConfig.configuration?.qemuPid ?? null
+      const pidfilePid = vmConfig.internalName ? this.recoverStalePidFromPidfile(vmConfig.internalName) : null
+      const needsStop =
+        vmConfig.status === 'running' ||
+        vmConfig.status === 'deleting' ||
+        (dbPid !== null && this.isProcessAlive(dbPid)) ||
+        pidfilePid !== null
+
+      if (needsStop) {
+        this.debug.log(`VM ${vmId} (status=${vmConfig.status}, dbPid=${dbPid ?? 'none'}, pidfilePid=${pidfilePid ?? 'none'}) stopping before destroying resources`)
         await this.stop(vmId, { graceful: false, timeout: 5000, force: true })
       } else {
-        // stop() only runs for status==='running'. But a VM parked in 'off'/'error'/
-        // 'installing' (e.g. an install-loop the tracker marked 'error', or a state
-        // lost on a backend restart) can still have a live -daemonize'd QEMU serving
-        // SPICE. Deleting it must reap that orphan too, so recover it from the pidfile
-        // and force-kill (identity-checked, fail-closed) rather than leaving it running
-        // after the DB record and disk are gone.
-        const orphanPid = this.recoverStalePidFromPidfile(vmConfig.internalName)
-        if (orphanPid !== null) {
-          this.debug.log('warn', `VM ${vmId}: status='${vmConfig.status}' (not running) but a live QEMU (PID ${orphanPid}) was found via its pidfile during delete — force-killing the orphan`)
-          await this.forceKillProcess(orphanPid, vmConfig.internalName)
+        // Ensure EventHandler is detached, Helios is deregistered, and Hyperion runtime
+        // artifacts are cleaned up even when the VM was already marked stopped/off.
+        await this.eventHandler.detachFromVM(vmId).catch(() => {})
+        const heliosShmCandidate = this.resolveHeliosConfig(vmId).shmPath
+        if (this.isHeliosEnabled() || fs.existsSync(heliosShmCandidate)) {
+          await this.deregisterVmFromHeliosHost(vmId, heliosShmCandidate)
         }
+        this.cleanupHyperionRuntimeFiles(vmId, vmConfig.internalName)
       }
 
       const tapDevice = vmConfig.configuration?.tapDeviceName
@@ -2590,6 +2608,47 @@ export class VMLifecycle {
     )
   }
 
+  /**
+   * Detects HyperionCtl (`.ctl`) vs QMP (`.sock`) from the socket path when operating
+   * on existing VMs (handles mixed or migrated hypervisor environments), falling back
+   * to `resolveHypervisor()` for non-standard socket names.
+   */
+  private createControlClient (
+    socketPath: string,
+    options?: { connectTimeout?: number; reconnect?: boolean; maxReconnectAttempts?: number }
+  ): VMControlClient {
+    const isHyperionSocket = socketPath.endsWith('.ctl')
+      ? true
+      : (socketPath.endsWith('.sock') ? false : this.resolveHypervisor() === 'hyperion')
+    return isHyperionSocket
+      ? new HyperionCtlClient(socketPath, options)
+      : new QMPClient(socketPath, options)
+  }
+
+  /**
+   * Best-effort cleanup of Hyperion runtime artifacts (spec JSON, ctl socket, HFB0/HAU0 SHM).
+   */
+  private cleanupHyperionRuntimeFiles (vmId: string, internalName?: string): void {
+    if (internalName) {
+      const specCandidate = path.join(this.pidfileDir, `${internalName}.spec.json`)
+      if (fs.existsSync(specCandidate)) {
+        this.safeUnlinkSocketOrFile(specCandidate, 'Hyperion spec file')
+      }
+      const ctlCandidate = path.join(this.hyperionRunDir ?? getHyperionRunDir(), `${internalName}.ctl`)
+      if (fs.existsSync(ctlCandidate)) {
+        this.safeUnlinkSocketOrFile(ctlCandidate, 'HyperionCtl socket')
+      }
+    }
+    const fbCandidate = path.join(getHyperionFbDir(), `${vmId}.fb`)
+    if (fs.existsSync(fbCandidate)) {
+      this.safeUnlinkSocketOrFile(fbCandidate, 'Hyperion framebuffer')
+    }
+    const audioCandidate = path.join(getHyperionFbDir(), `${vmId}.audio`)
+    if (fs.existsSync(audioCandidate)) {
+      this.safeUnlinkSocketOrFile(audioCandidate, 'Hyperion audio SHM')
+    }
+  }
+
   private async withQMPClient<T> (
     vmId: string,
     qmpSocketPath: string,
@@ -2601,9 +2660,9 @@ export class VMLifecycle {
       return await fn(borrowed)
     }
 
-    const client: VMControlClient = this.resolveHypervisor() === 'hyperion'
-      ? new HyperionCtlClient(qmpSocketPath, { connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT })
-      : new QMPClient(qmpSocketPath, { connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT })
+    const client: VMControlClient = this.createControlClient(qmpSocketPath, {
+      connectTimeout: DEFAULT_QMP_CONNECT_TIMEOUT
+    })
     await client.connect()
     try {
       return await fn(client)
@@ -3051,7 +3110,6 @@ export class VMLifecycle {
           vncDisplay
         })
         builder.addHeliosIvshmem(heliosCfg.shmPath, heliosCfg.sizeMB)
-        builder.addHeliosVsock(heliosCfg.vsockCid)
         this.debug.log(
           'info',
           `Helios GPU configured for VM ${config.vmId} (os=${config.os}, shm=${heliosCfg.shmPath}, sizeMB=${heliosCfg.sizeMB}, vsockCid=${heliosCfg.vsockCid}, display=${usingDbusDisplay ? 'dbus(gl=off)' : 'vnc'})`
@@ -3110,6 +3168,11 @@ export class VMLifecycle {
       })
       builder.addVnc(vncConfig)
     }
+
+    // Always attach deterministic virtio-vsock (when /dev/vhost-vsock is accessible)
+    // for ALL VMs (GPU and non-GPU) so infinibay-agent and Helios can use AF_VSOCK.
+    const qemuVsockCid = qemuConfig?.helios?.vsockCid ?? this.deriveHeliosVsockCid(config.vmId)
+    builder.addHeliosVsock(qemuVsockCid)
 
     // QMP socket
     builder.addQmp(qmpSocketPath)
@@ -3464,6 +3527,11 @@ export class VMLifecycle {
       .setTablet(config.enableUsbTablet ?? vmOpts?.enableUsbTablet ?? true)
       .setAudio(enableAudio, enableAudio ? path.join(fbDir, `${config.vmId}.audio`) : undefined)
 
+    // Always attach deterministic virtio-vsock for ALL Hyperion VMs (GPU and non-GPU)
+    // so infinibay-agent can communicate over AF_VSOCK even without a shared GPU.
+    const hyperionVsockCid = vmOpts?.helios?.vsockCid ?? this.deriveHeliosVsockCid(config.vmId)
+    builder.setVsock(hyperionVsockCid)
+
     const wantsSharedGpu = config.displayType === 'infinigpu' || config.gpuMode === 'shared'
     if (wantsSharedGpu && this.isHeliosEnabled()) {
       const heliosCfg = vmOpts?.helios ?? this.resolveHeliosConfig(config.vmId, {
@@ -3471,14 +3539,12 @@ export class VMLifecycle {
         overrideSizeMB: config.heliosShmSizeMB
       })
       // Translate Infinibay's Helios paravirtualized GPU attachment onto Hyperion's
-      // generic ivshmem PCI BAR2 (`shmDevices`) + `virtio-vsock-pci` (`vsock`) primitives.
-      builder
-        .addShmDevice({
-          id: 'shm0',
-          path: heliosCfg.shmPath,
-          sizeMB: heliosCfg.sizeMB
-        })
-        .setVsock(heliosCfg.vsockCid)
+      // generic ivshmem PCI BAR2 (`shmDevices`) primitive.
+      builder.addShmDevice({
+        id: 'shm0',
+        path: heliosCfg.shmPath,
+        sizeMB: heliosCfg.sizeMB
+      })
     }
 
     const enableNumaCtlPinning = config.enableNumaCtlPinning ?? vmOpts?.enableNumaCtlPinning ?? false
@@ -3929,6 +3995,27 @@ export class VMLifecycle {
   }
 
   /**
+   * Resolves a Linux DRM render node (e.g. `renderD129` or `/dev/dri/renderD129`)
+   * to its canonical PCI bus address (e.g. `0000:41:00.0`) via sysfs so
+   * `helios-host` can bind the VM to the exact allocated GPU on multi-GPU hosts.
+   */
+  private resolveRenderNodePciBus (renderNode?: string | null): string | undefined {
+    if (!renderNode) return undefined
+    const nodeName = path.basename(renderNode.trim())
+    if (!/^renderD\d+$/.test(nodeName)) return undefined
+    try {
+      const target = fs.readlinkSync(`/sys/class/drm/${nodeName}/device`)
+      const pciBus = path.basename(target)
+      if (/^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$/.test(pciBus)) {
+        return pciBus.toLowerCase()
+      }
+    } catch {
+      // Non-Linux host or mock/unmapped sysfs node: fall back to helios-host default.
+    }
+    return undefined
+  }
+
+  /**
    * Best-effort registration of a VM with `helios-host`'s loopback control API (`:9454`).
    */
   private async registerVmWithHeliosHost (
@@ -3936,12 +4023,26 @@ export class VMLifecycle {
     internalName: string,
     shmPath: string,
     sizeMB: number,
-    vsockCid: number
+    vsockCid: number,
+    gpuOptions?: {
+      vramMinMb?: number | null
+      vramMaxMb?: number | null
+      renderNode?: string | null
+    }
   ): Promise<void> {
     const baseUrl = (process.env.HELIOS_HOST_HTTP_URL ?? 'http://127.0.0.1:9454').replace(/\/+$/, '')
     const url = `${baseUrl}/v1/vms/${encodeURIComponent(vmId)}/register`
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 2000)
+    const vramMinMb =
+      typeof gpuOptions?.vramMinMb === 'number' && Number.isFinite(gpuOptions.vramMinMb) && gpuOptions.vramMinMb > 0
+        ? Math.trunc(gpuOptions.vramMinMb)
+        : 2048
+    const vramMaxMb =
+      typeof gpuOptions?.vramMaxMb === 'number' && Number.isFinite(gpuOptions.vramMaxMb) && gpuOptions.vramMaxMb >= vramMinMb
+        ? Math.trunc(gpuOptions.vramMaxMb)
+        : Math.max(vramMinMb, 8192)
+    const pciBus = this.resolveRenderNodePciBus(gpuOptions?.renderNode)
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' }
       const secret = process.env.HELIOS_SECRET ?? process.env.TOKENKEY
@@ -3959,11 +4060,12 @@ export class VMLifecycle {
           shm_size_mib: sizeMB,
           shm_size_bytes: sizeMB * 1024 * 1024,
           vsock_cid: vsockCid,
-          gpu_index: 0,
-          vram_soft_mb: 2048,
-          vram_hard_mb: 8192,
-          vram_min_mb: 2048,
-          vram_max_mb: 8192,
+          ...(pciBus ? { pci_bus: pciBus } : {}),
+          ...(gpuOptions?.renderNode ? { gpu_render_node: gpuOptions.renderNode } : {}),
+          vram_soft_mb: vramMinMb,
+          vram_hard_mb: vramMaxMb,
+          vram_min_mb: vramMinMb,
+          vram_max_mb: vramMaxMb,
           queues: 12,
           service_class: 'interactive'
         })
