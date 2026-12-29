@@ -640,3 +640,181 @@ describe('PrismaAdapter node scoping (G0 — node-scoped enumeration reads)', ()
     expect(captured.findFirst[0]).toEqual({ internalName: 'vm-one' })
   })
 })
+
+describe('PrismaAdapter — remaining CRUD, error mapping & config helpers', () => {
+  it('findMachine returns record, null when absent, and wraps DB errors', async () => {
+    const prisma = makeFakePrisma({
+      machine: {
+        findUnique: jest.fn()
+          .mockResolvedValueOnce({ id: 'm-1', status: 'running' })
+          .mockResolvedValueOnce(null)
+          .mockRejectedValueOnce(new Error('boom'))
+      }
+    })
+    const adapter = new PrismaAdapter(prisma)
+    expect(await adapter.findMachine('m-1')).toEqual({ id: 'm-1', status: 'running' })
+    expect(await adapter.findMachine('m-2')).toBeNull()
+    await expect(adapter.findMachine('m-3')).rejects.toMatchObject({ code: PrismaAdapterErrorCode.QUERY_FAILED })
+  })
+
+  it('updateMachineStatus handles count=0 without guard and wraps DB errors', async () => {
+    const prisma = makeFakePrisma({
+      machine: {
+        updateMany: jest.fn()
+          .mockResolvedValueOnce({ count: 0 })
+          .mockRejectedValueOnce(new Error('write err'))
+      }
+    })
+    const adapter = new PrismaAdapter(prisma)
+    await expect(adapter.updateMachineStatus('m-gone', 'off')).resolves.toBeUndefined()
+    await expect(adapter.updateMachineStatus('m-1', 'off')).rejects.toMatchObject({ code: PrismaAdapterErrorCode.UPDATE_FAILED })
+  })
+
+  it('clearMachineConfiguration & clearVolatileMachineConfiguration succeed and wrap DB errors', async () => {
+    const updateMany = jest.fn()
+      .mockResolvedValueOnce({ count: 1 })
+      .mockRejectedValueOnce(new Error('fail1'))
+      .mockResolvedValueOnce({ count: 1 })
+      .mockRejectedValueOnce(new Error('fail2'))
+    const prisma = makeFakePrisma({ machineConfiguration: { updateMany } })
+    const adapter = new PrismaAdapter(prisma)
+
+    await adapter.clearMachineConfiguration('m-1')
+    await expect(adapter.clearMachineConfiguration('m-1')).rejects.toMatchObject({ code: PrismaAdapterErrorCode.UPDATE_FAILED })
+    await adapter.clearVolatileMachineConfiguration('m-1')
+    await expect(adapter.clearVolatileMachineConfiguration('m-1')).rejects.toMatchObject({ code: PrismaAdapterErrorCode.UPDATE_FAILED })
+  })
+
+  it('updateMachineConfiguration validates machineId, normalizes legacy infiniServiceSocketPath, and wraps DB errors', async () => {
+    const upsert = jest.fn()
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(new Error('upsert fail'))
+    const prisma = makeFakePrisma({ machineConfiguration: { upsert } })
+    const adapter = new PrismaAdapter(prisma)
+
+    await expect(adapter.updateMachineConfiguration('', {})).rejects.toMatchObject({
+      code: PrismaAdapterErrorCode.INVALID_INPUT
+    })
+
+    await adapter.updateMachineConfiguration('m-1', { infiniServiceSocketPath: '/run/legacy.sock' })
+    expect(upsert.mock.calls[0][0].update).toMatchObject({ agentSocketPath: '/run/legacy.sock' })
+
+    await expect(adapter.updateMachineConfiguration('m-1', { qemuPid: 1 })).rejects.toMatchObject({
+      code: PrismaAdapterErrorCode.UPDATE_FAILED
+    })
+  })
+
+  it('transitionVMStatus handles MACHINE_NOT_FOUND, status conflict, P2002, and P2025', async () => {
+    const adapterMissing = new PrismaAdapter(makeFakePrisma({
+      machine: { findUnique: async () => null }
+    }))
+    await expect(adapterMissing.transitionVMStatus('m-x', 'off', 'starting', 1))
+      .rejects.toMatchObject({ code: PrismaAdapterErrorCode.MACHINE_NOT_FOUND })
+
+    const adapterStatus = new PrismaAdapter(makeFakePrisma({
+      machine: { findUnique: async () => fullMachineRow({ status: 'running', version: 1 }) }
+    }))
+    await expect(adapterStatus.transitionVMStatus('m-1', 'off', 'starting', 1))
+      .rejects.toMatchObject({ code: PrismaAdapterErrorCode.UPDATE_FAILED })
+
+    const adapterP2002 = new PrismaAdapter(makeFakePrisma({
+      transaction: async () => { throw { code: 'P2002' } }
+    }))
+    await expect(adapterP2002.transitionVMStatus('m-1', 'off', 'starting', 1))
+      .rejects.toMatchObject({ code: PrismaAdapterErrorCode.CONSTRAINT_VIOLATION })
+
+    const adapterP2025 = new PrismaAdapter(makeFakePrisma({
+      transaction: async () => { throw { code: 'P2025' } }
+    }))
+    await expect(adapterP2025.transitionVMStatus('m-1', 'off', 'starting', 1))
+      .rejects.toMatchObject({ code: PrismaAdapterErrorCode.MACHINE_NOT_FOUND })
+  })
+
+  it('getFirewallRules sorts dept + VM rules by priority, and helper getters return expected values or throw on DB error', async () => {
+    const makeRule = (id: string, priority: number) => ({
+      id, name: id, description: null, action: 'ACCEPT', direction: 'IN',
+      priority, protocol: 'tcp', srcPortStart: null, srcPortEnd: null,
+      dstPortStart: 443, dstPortEnd: 443, srcIpAddr: null, srcIpMask: null,
+      dstIpAddr: null, dstIpMask: null, connectionState: null, overridesDept: false
+    })
+
+    const prisma = makeFakePrisma({
+      machine: {
+        findUnique: jest.fn()
+          .mockResolvedValueOnce({
+            id: 'm-1',
+            department: { id: 'd-1', name: 'eng', firewallRuleSet: { id: 'rs-d', name: 'd', internalName: 'd', priority: 1, isActive: true, rules: [makeRule('r2', 200)] } },
+            firewallRuleSet: { id: 'rs-v', name: 'v', internalName: 'v', priority: 1, isActive: true, rules: [makeRule('r1', 50)] }
+          })
+          .mockResolvedValueOnce({ firewallRuleSetId: 'rs-v' })
+          .mockResolvedValueOnce(null)
+          .mockRejectedValueOnce(new Error('db err'))
+          .mockResolvedValueOnce({ internalName: 'vm-alpha' })
+          .mockResolvedValueOnce(null)
+          .mockRejectedValueOnce(new Error('db err'))
+      }
+    })
+    const adapter = new PrismaAdapter(prisma)
+
+    const rules = await adapter.getFirewallRules('m-1')
+    expect(rules.map(r => r.id)).toEqual(['r1', 'r2'])
+
+    expect(await adapter.getFirewallRuleSetId('m-1')).toBe('rs-v')
+    expect(await adapter.getFirewallRuleSetId('m-missing')).toBeNull()
+    await expect(adapter.getFirewallRuleSetId('m-err')).rejects.toMatchObject({ code: PrismaAdapterErrorCode.QUERY_FAILED })
+
+    expect(await adapter.getMachineDiskPath('m-1')).toContain('vm-alpha')
+    expect(await adapter.getMachineDiskPath('m-missing')).toBeNull()
+    await expect(adapter.getMachineInternalName('m-err')).rejects.toMatchObject({ code: PrismaAdapterErrorCode.QUERY_FAILED })
+  })
+
+  it('handles malformed cpuPinning gracefully and returns null when findMachineWithConfig finds no machine', async () => {
+    const row1 = fullMachineRow({
+      configuration: { ...fullConfigRow(), cpuPinning: 'not-an-object' },
+      firewallRuleSet: { id: 'rs-1', name: 'vm', internalName: 'vm', priority: 1, isActive: true, rules: [] },
+      department: { id: 'd-1', name: 'dept', firewallRuleSet: null }
+    })
+    const row2 = fullMachineRow({
+      configuration: { ...fullConfigRow(), cpuPinning: { cores: ['bad'] } }
+    })
+    const prisma = makeFakePrisma({
+      machine: {
+        findUnique: jest.fn()
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce(row1)
+          .mockResolvedValueOnce(row2)
+          .mockRejectedValueOnce(new Error('db down'))
+      }
+    })
+    const adapter = new PrismaAdapter(prisma)
+    expect(await adapter.findMachineWithConfig('m-none')).toBeNull()
+    const c1 = await adapter.findMachineWithConfig('m-1')
+    expect(c1?.configuration?.cpuPinning).toBeNull()
+    expect(c1?.firewallRuleSet?.id).toBe('rs-1')
+    expect(c1?.department?.id).toBe('d-1')
+    const c2 = await adapter.findMachineWithConfig('m-2')
+    expect(c2?.configuration?.cpuPinning).toBeNull()
+    await expect(adapter.findMachineWithConfig('m-err')).rejects.toMatchObject({ code: PrismaAdapterErrorCode.QUERY_FAILED })
+  })
+
+  it('findMachinesByStatuses wraps DB error and findMachineByInternalName nulls foreign moving VM config', async () => {
+    const prisma = makeFakePrisma({
+      machine: {
+        findMany: jest.fn().mockRejectedValueOnce(new Error('fail')),
+        findFirst: jest.fn().mockResolvedValueOnce({
+          id: 'm-foreign',
+          status: 'moving',
+          nodeId: 'node-B',
+          internalName: 'vm-moving',
+          configuration: { qemuPid: 999, tapDeviceName: 'vnet-x', qmpSocketPath: '/run/x.sock' }
+        })
+      }
+    })
+    const adapter = new PrismaAdapter(prisma, 'node-A')
+    await expect(adapter.findMachinesByStatuses(['starting'])).rejects.toMatchObject({ code: PrismaAdapterErrorCode.QUERY_FAILED })
+
+    const rec = await adapter.findMachineByInternalName('vm-moving')
+    expect(rec?.status).toBe('moving')
+    expect(rec?.MachineConfiguration).toBeNull()
+  })
+})

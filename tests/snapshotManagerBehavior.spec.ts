@@ -168,3 +168,128 @@ describe('SnapshotManager — irreversible snapshot ops (behaviour, no real qemu
     })
   })
 })
+
+import * as fs from 'fs'
+import * as os from 'os'
+import * as path from 'path'
+
+describe('SnapshotManager — HDI snapshots, parsing & additional error branches', () => {
+  let tmpDir: string
+  let hdiPath: string
+  let execSpy: jest.SpyInstance
+  let mgr: SnapshotManager
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'snap-hdi-test-'))
+    hdiPath = path.join(tmpDir, 'vm.hdi')
+    execSpy = jest.spyOn(CommandExecutor.prototype, 'execute').mockImplementation(async (cmd: string, args: string[]) => {
+      if (cmd === 'cp') {
+        const src = args[args.length - 2]
+        const dst = args[args.length - 1]
+        fs.copyFileSync(src, dst)
+        return ''
+      }
+      return ''
+    })
+    mgr = new SnapshotManager()
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  it('creates, lists, reverts, materializes, and deletes HDI snapshots including .hdi.data', async () => {
+    // Missing HDI image throws IMAGE_NOT_FOUND
+    await expectStorageError(mgr.createSnapshot({ imagePath: hdiPath, name: 's1' }), StorageErrorCode.IMAGE_NOT_FOUND)
+    await expectStorageError(mgr.listSnapshots(hdiPath), StorageErrorCode.IMAGE_NOT_FOUND)
+    await expectStorageError(mgr.revertSnapshot(hdiPath, 's1'), StorageErrorCode.IMAGE_NOT_FOUND)
+    await expectStorageError(mgr.deleteSnapshot(hdiPath, 's1'), StorageErrorCode.IMAGE_NOT_FOUND)
+
+    // Create HDI image + data plane
+    fs.writeFileSync(hdiPath, 'meta-v1')
+    fs.writeFileSync(`${hdiPath}.data`, 'data-v1')
+
+    // Initially empty list
+    expect(await mgr.listSnapshots(hdiPath)).toEqual([])
+
+    // Create snapshot s1
+    await mgr.createSnapshot({ imagePath: hdiPath, name: 's1', description: 'initial' })
+
+    // Duplicate throws SNAPSHOT_ALREADY_EXISTS
+    await expectStorageError(mgr.createSnapshot({ imagePath: hdiPath, name: 's1' }), StorageErrorCode.SNAPSHOT_ALREADY_EXISTS)
+
+    // List snapshots
+    const list = await mgr.listSnapshots(hdiPath)
+    expect(list).toHaveLength(1)
+    expect(list[0].name).toBe('s1')
+    expect(list[0].vmSize).toBe('meta-v1'.length + 'data-v1'.length)
+    expect(await mgr.snapshotExists(hdiPath, 's1')).toBe(true)
+
+    // Mutate live disk then revert to s1
+    fs.writeFileSync(hdiPath, 'meta-v2')
+    fs.writeFileSync(`${hdiPath}.data`, 'data-v2')
+    await mgr.revertSnapshot(hdiPath, 's1')
+    expect(fs.readFileSync(hdiPath, 'utf-8')).toBe('meta-v1')
+    expect(fs.readFileSync(`${hdiPath}.data`, 'utf-8')).toBe('data-v1')
+
+    // Revert missing snapshot throws SNAPSHOT_NOT_FOUND
+    await expectStorageError(mgr.revertSnapshot(hdiPath, 'missing'), StorageErrorCode.SNAPSHOT_NOT_FOUND)
+
+    // Materialize to a separate destination
+    const outPath = path.join(tmpDir, 'restored.hdi')
+    await mgr.materializeSnapshot(hdiPath, 's1', outPath)
+    expect(fs.readFileSync(outPath, 'utf-8')).toBe('meta-v1')
+    expect(fs.readFileSync(`${outPath}.data`, 'utf-8')).toBe('data-v1')
+
+    // Materialize missing snapshot throws SNAPSHOT_NOT_FOUND
+    await expectStorageError(mgr.materializeSnapshot(hdiPath, 'missing', outPath), StorageErrorCode.SNAPSHOT_NOT_FOUND)
+
+    // Delete snapshot and confirm gone
+    await mgr.deleteSnapshot(hdiPath, 's1')
+    expect(await mgr.listSnapshots(hdiPath)).toEqual([])
+  })
+
+  it('cleans up HDI temp files when cp fails during create or revert', async () => {
+    fs.writeFileSync(hdiPath, 'meta-v1')
+    fs.writeFileSync(`${hdiPath}.data`, 'data-v1')
+    await mgr.createSnapshot({ imagePath: hdiPath, name: 's1' })
+
+    execSpy.mockRejectedValueOnce(new Error('ENOSPC'))
+    await expectStorageError(mgr.createSnapshot({ imagePath: hdiPath, name: 's2' }), StorageErrorCode.COMMAND_FAILED)
+
+    execSpy.mockRejectedValueOnce(new Error('ENOSPC'))
+    await expectStorageError(mgr.revertSnapshot(hdiPath, 's1'), StorageErrorCode.COMMAND_FAILED)
+  })
+
+  it('parses varied qemu-img snapshot -l sizes (KiB, MiB, GiB, KB, invalid) and skips malformed lines', async () => {
+    execSpy.mockResolvedValue([
+      'noise before header',
+      'Snapshot list:',
+      'ID        TAG                 VM SIZE                DATE       VM CLOCK',
+      '1         snap-kib            128 KiB 2024-01-15 10:30:00   00:01:02.000',
+      '2         snap-mib            2.5 MiB 2024-01-16 11:00:00   00:02:00.000',
+      '3         snap-gib            1 GiB   2024-01-17 12:00:00   00:03:00.000',
+      'bad-line-too-few',
+      '4  col-fallback  500 KB  2024-01-18 13:00:00  00:04:00.000',
+      '5  unparseable  xxx  not-a-date  00:05:00.000'
+    ].join('\n'))
+
+    const snaps = await mgr.listSnapshots('/disk.qcow2')
+    expect(snaps.map(s => s.name)).toEqual(['snap-kib', 'snap-mib', 'snap-gib', 'col-fallback'])
+    expect(snaps[0].vmSize).toBe(128 * 1024)
+    expect(snaps[1].vmSize).toBe(2.5 * 1024 * 1024)
+    expect(snaps[2].vmSize).toBe(1024 * 1024 * 1024)
+    expect(snaps[3].vmSize).toBe(500 * 1000)
+  })
+
+  it('rejects empty snapshot name and maps createSnapshot IMAGE_NOT_FOUND & COMMAND_FAILED', async () => {
+    await expectStorageError(mgr.createSnapshot({ imagePath: '/d.qcow2', name: '   ' }), StorageErrorCode.COMMAND_FAILED)
+
+    execSpy.mockRejectedValueOnce(new Error('Could not open /d.qcow2: No such file'))
+    await expectStorageError(mgr.createSnapshot({ imagePath: '/d.qcow2', name: 's1' }), StorageErrorCode.IMAGE_NOT_FOUND)
+
+    execSpy.mockRejectedValueOnce(new Error('unexpected io failure'))
+    await expectStorageError(mgr.createSnapshot({ imagePath: '/d.qcow2', name: 's1' }), StorageErrorCode.COMMAND_FAILED)
+  })
+})

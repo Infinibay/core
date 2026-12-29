@@ -199,3 +199,126 @@ describe('QemuImgService — irreversible disk ops (behaviour, no real qemu-img)
     })
   })
 })
+
+import * as fs from 'fs'
+import * as os from 'os'
+import * as path from 'path'
+
+describe('QemuImgService — HDI paths, qcow2 options, convert & check edge cases', () => {
+  let execSpy: jest.SpyInstance
+  let svc: QemuImgService
+  let tmpDir: string
+
+  beforeEach(() => {
+    execSpy = jest.spyOn(CommandExecutor.prototype, 'execute').mockResolvedValue('')
+    svc = new QemuImgService()
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qemu-img-svc-'))
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  it('validates qcow2 clusterSize, preallocation, and sizeGB, and supports qcow2 linked clones', async () => {
+    await svc.createImage({
+      path: '/d.qcow2', sizeGB: 10, format: 'qcow2', clusterSize: 65536, preallocation: 'metadata'
+    })
+    expect(execSpy.mock.calls[0][1]).toEqual([
+      'create', '-f', 'qcow2', '-o', 'cluster_size=65536,preallocation=metadata', '--', '/d.qcow2', '10G'
+    ])
+
+    await expectStorageError(
+      svc.createImage({ path: '/d.qcow2', sizeGB: 10, format: 'qcow2', clusterSize: 99999 }),
+      StorageErrorCode.COMMAND_FAILED
+    )
+    await expectStorageError(
+      svc.createImage({ path: '/d.qcow2', sizeGB: 10, format: 'qcow2', preallocation: 'bogus' as any }),
+      StorageErrorCode.COMMAND_FAILED
+    )
+    await expectStorageError(
+      svc.createImage({ path: '/d.qcow2', sizeGB: 0, format: 'qcow2' }),
+      StorageErrorCode.INVALID_SIZE
+    )
+
+    await svc.createImage({ path: '/clone.qcow2', sizeGB: 0, format: 'qcow2', backingFile: '/base.qcow2' })
+    expect(execSpy.mock.calls[1][1]).toEqual([
+      'create', '-f', 'qcow2', '-F', 'qcow2', '-b', '/base.qcow2', '--', '/clone.qcow2'
+    ])
+  })
+
+  it('handles HDI create, getImageInfo (including HDI1 magic detection), resize, convert, and check', async () => {
+    // HDI create plain & invalid size & error
+    await expectStorageError(
+      svc.createImage({ path: '/a.hdi', sizeGB: 0, format: 'hdi' }),
+      StorageErrorCode.INVALID_SIZE
+    )
+    await svc.createImage({ path: '/a.hdi', sizeGB: 20, format: 'hdi' })
+    expect(execSpy.mock.calls[0][1]).toEqual(['img', 'create', '/a.hdi', 'hdi', '20480M'])
+
+    execSpy.mockRejectedValueOnce(new Error('hyperion crash'))
+    await expectStorageError(
+      svc.createImage({ path: '/a.hdi', sizeGB: 10, format: 'hdi' }),
+      StorageErrorCode.COMMAND_FAILED
+    )
+
+    // HDI getImageInfo success, not found, error, and magic-byte detection on non-.hdi file
+    const magicFile = path.join(tmpDir, 'disk.bin')
+    fs.writeFileSync(magicFile, Buffer.from([0x48, 0x44, 0x49, 0x31, 0, 0, 0, 0]))
+    execSpy.mockResolvedValueOnce(JSON.stringify({
+      path: magicFile, virtual_size: 4096, allocated_clusters: 2, cluster_size: 1024, backing_file: '/base.hdi'
+    }))
+    const info = await svc.getImageInfo(magicFile)
+    expect(info).toMatchObject({ format: 'hdi', virtualSize: 4096, actualSize: 2048, backingFile: '/base.hdi' })
+
+    execSpy.mockRejectedValueOnce(new Error('No such file'))
+    await expectStorageError(svc.getImageInfo('/missing.hdi'), StorageErrorCode.IMAGE_NOT_FOUND)
+    execSpy.mockRejectedValueOnce(new Error('io error'))
+    await expectStorageError(svc.getImageInfo('/broken.hdi'), StorageErrorCode.COMMAND_FAILED)
+
+    // HDI resize success & error
+    execSpy.mockResolvedValueOnce('')
+    await svc.resizeImage('/a.hdi', 30)
+    expect(execSpy.mock.calls[execSpy.mock.calls.length - 1][1]).toEqual(['img', 'resize', '/a.hdi', '30720M'])
+    execSpy.mockRejectedValueOnce(new Error('resize err'))
+    await expectStorageError(svc.resizeImage('/a.hdi', 30), StorageErrorCode.COMMAND_FAILED)
+
+    // HDI convert & compressed qcow2 convert & invalid destFormat
+    await expectStorageError(
+      svc.convertImage({ sourcePath: '/a.qcow2', destPath: '/b.bad', destFormat: 'bad' as any }),
+      StorageErrorCode.INVALID_FORMAT
+    )
+    jest.spyOn(svc, 'getImageInfo').mockResolvedValueOnce({ filename: '/a.hdi', format: 'hdi', virtualSize: 1024, actualSize: 512 })
+    execSpy.mockResolvedValueOnce('')
+    await svc.convertImage({ sourcePath: '/a.hdi', destPath: '/b.raw', destFormat: 'raw' })
+    expect(execSpy.mock.calls[execSpy.mock.calls.length - 1][1]).toEqual(['img', 'convert', '/a.hdi', '/b.raw', 'raw'])
+
+    jest.spyOn(svc, 'getImageInfo').mockResolvedValueOnce({ filename: '/a.raw', format: 'raw', virtualSize: 1024, actualSize: 512 })
+    execSpy.mockResolvedValueOnce('')
+    await svc.convertImage({ sourcePath: '/a.raw', destPath: '/b.qcow2', destFormat: 'qcow2', compress: true })
+    expect(execSpy.mock.calls[execSpy.mock.calls.length - 1][1]).toContain('-c')
+
+    // HDI check ok, corrupt, error
+    execSpy.mockResolvedValueOnce(JSON.stringify({ ok: true, leaked_clusters: 0, corrupt_entries: 0 }))
+    expect(await svc.checkImage('/a.hdi')).toMatchObject({ errors: 0, leaks: 0, corruptions: 0 })
+    execSpy.mockResolvedValueOnce(JSON.stringify({ ok: false, leaked_clusters: 2, corrupt_entries: 3 }))
+    expect(await svc.checkImage('/a.hdi')).toMatchObject({ errors: 3, leaks: 2, corruptions: 3 })
+    execSpy.mockRejectedValueOnce(new Error('check crash'))
+    await expectStorageError(svc.checkImage('/a.hdi'), StorageErrorCode.COMMAND_FAILED)
+  })
+
+  it('handles clean qemu-img check exit 0, message stdout fallback, missing image, and command failure', async () => {
+    execSpy.mockResolvedValueOnce(JSON.stringify({ 'check-errors': 0, leaks: 0, corruptions: 0, 'total-clusters': 10, 'allocated-clusters': 5 }))
+    expect(await svc.checkImage('/ok.qcow2')).toEqual({ errors: 0, leaks: 0, corruptions: 0, totalClusters: 10, allocatedClusters: 5 })
+
+    // Legacy message-scraping fallback
+    execSpy.mockRejectedValueOnce(new Error('exit 3\nstdout: {"check-errors":1,"leaks":0,"corruptions":0}\nstderr: warn'))
+    expect((await svc.checkImage('/warn.qcow2')).errors).toBe(1)
+
+    execSpy.mockRejectedValueOnce(new Error('Could not open /missing.qcow2: No such file'))
+    await expectStorageError(svc.checkImage('/missing.qcow2'), StorageErrorCode.IMAGE_NOT_FOUND)
+
+    execSpy.mockRejectedValueOnce(new Error('unexpected failure'))
+    await expectStorageError(svc.checkImage('/err.qcow2'), StorageErrorCode.COMMAND_FAILED)
+  })
+})

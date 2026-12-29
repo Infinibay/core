@@ -280,3 +280,150 @@ describe('HyperionCtlClient (real AF_UNIX NDJSON)', () => {
     await client.disconnect()
   })
 })
+
+describe('HyperionCtlClient — QMP dispatch, network controls, errors & reconnect', () => {
+  let tmpDir: string
+  let sockPath: string
+  let server: net.Server
+  let serverSockets: net.Socket[]
+  let nextStatusPayload: Record<string, unknown>
+  let nextBalloonPayload: Record<string, unknown>
+
+  beforeEach(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hyperion-ctl-ext-'))
+    sockPath = path.join(tmpDir, 'vm-ext.sock')
+    serverSockets = []
+    nextStatusPayload = { state: 'stopped' }
+    nextBalloonPayload = { actual_mib: 512 }
+
+    server = net.createServer((socket) => {
+      serverSockets.push(socket)
+      let buf = ''
+      socket.on('data', (chunk) => {
+        buf += chunk.toString('utf8')
+        let nl: number
+        while ((nl = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, nl).trim()
+          buf = buf.slice(nl + 1)
+          if (!line) continue
+          const req = JSON.parse(line) as Record<string, unknown>
+          const id = String(req.id ?? '0')
+          const op = String(req.op ?? '')
+          const reply = (result: unknown) =>
+            socket.write(JSON.stringify({ protocol: 'hyperionctl/1.0', id, ok: true, result }) + '\n')
+
+          if (op === 'vm.status') reply(nextStatusPayload)
+          else if (op === 'vm.balloon_info') reply(nextBalloonPayload)
+          else if (op === 'vm.stop' && req.fail) {
+            socket.write(JSON.stringify({ protocol: 'hyperionctl/1.0', id, ok: false, error: 'stop failed' }) + '\n')
+          } else {
+            reply({ op, echoed: req })
+          }
+        }
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve))
+  })
+
+  afterEach(async () => {
+    for (const s of serverSockets) s.destroy()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  it('dispatches all QMP command names through execute() and supports native network/media/stats helpers', async () => {
+    const client = new HyperionCtlClient(sockPath, { connectTimeout: 2000, commandTimeout: 2000 })
+    await Promise.all([client.connect(), client.connect()])
+    await client.connect() // already connected no-op
+
+    expect(client.getHelloInfo()).toBeNull()
+    expect(client.isReconnecting()).toBe(false)
+
+    // State normalization variants via queryStatus / execute('query-status')
+    nextStatusPayload = { state: 'stopped' }
+    expect((await client.execute<any>('query-status')).status).toBe('shutdown')
+    nextStatusPayload = { state: 'booting' }
+    expect((await client.queryStatus()).status).toBe('prelaunch')
+    nextStatusPayload = { state: 'panicked' }
+    expect((await client.queryStatus()).status).toBe('guest-panicked')
+    nextStatusPayload = { state: 'unknown', running: false }
+    expect((await client.queryStatus()).status).toBe('paused')
+
+    // All remaining execute() switch branches
+    await client.execute('system_powerdown')
+    await client.execute('system_reset')
+    await client.execute('stop')
+    await client.execute('cont')
+    await client.execute('quit')
+    await client.execute('query-cpus-fast')
+    await client.execute('query-block')
+    await client.execute('balloon', { value: 1024 * 1024 * 128 })
+    await client.execute('eject', { device: 'cdrom0', force: true })
+    await client.execute('vm.custom_op', { x: 1 })
+
+    // Balloon info unit variants
+    nextBalloonPayload = { actual: 1000 }
+    expect((await client.execute<any>('query-balloon')).actual).toBe(1000)
+    nextBalloonPayload = { actual_mib: 2 }
+    expect((await client.queryBalloon()).actual).toBe(2 * 1024 * 1024)
+    nextBalloonPayload = { actual_pages: 10 }
+    expect((await client.queryBalloon()).actual).toBe(10 * 4096)
+
+    // Native helpers
+    await client.insertMedia('cdrom0', '/iso/os.iso')
+    await client.stats()
+    await client.netFirewallStats()
+    await client.netFirewallAuditTail(32)
+    await client.setNetFirewallPolicy({ defaultDeny: true, blockQuic443: true })
+    await client.updateNetQuota({ txLimitBytes: 100, rxLimitBytes: 200, alertOnly: true })
+    await client.updateNetRateLimits({ txBytesPerSec: 1000, maxSynPps: 50 })
+
+    // Noise messages (malformed JSON, unknown object, response without id, unknown id) do not crash
+    serverSockets[0].write('not-json\n{"foo":"bar"}\n{"ok":true}\n{"id":"9999","ok":true}\n')
+    await new Promise((r) => setTimeout(r, 15))
+
+    await client.disconnect()
+    // Reconnecting after intentional disconnect throws
+    await expect(client.connect()).rejects.toThrow(/has been disconnected/)
+  })
+
+  it('handles quit() expected socket errors and ignoreErrors option, plus call() when disconnected', async () => {
+    const client = new HyperionCtlClient(sockPath)
+    await expect(client.call('vm.status')).rejects.toThrow(/Not connected/)
+
+    const epipe = Object.assign(new Error('broken pipe'), { code: 'EPIPE' })
+    jest.spyOn(client, 'call').mockRejectedValueOnce(epipe)
+    await expect(client.quit()).resolves.toBeUndefined()
+
+    jest.spyOn(client, 'call').mockRejectedValueOnce(new Error('other fail'))
+    await expect(client.quit({ ignoreErrors: true })).resolves.toBeUndefined()
+
+    jest.spyOn(client, 'call').mockRejectedValueOnce(new Error('fatal fail'))
+    await expect(client.quit()).rejects.toThrow(/fatal fail/)
+  })
+
+  it('reports ENOENT on missing socket and emits reconnect_failed when reconnect exhausts attempts', async () => {
+    const missing = new HyperionCtlClient(path.join(tmpDir, 'nope.sock'), { connectTimeout: 300 })
+    await expect(missing.connect()).rejects.toThrow(/socket not found/)
+
+    const client = new HyperionCtlClient(sockPath, {
+      connectTimeout: 200,
+      reconnect: true,
+      reconnectDelay: 20,
+      maxReconnectAttempts: 1
+    })
+    await client.connect()
+    expect(client.isReconnecting()).toBe(true)
+
+    const failed = new Promise<void>((resolve) => client.once('reconnect_failed', resolve))
+    // Close server and destroy socket so reconnect fails
+    await new Promise<void>((resolve) => {
+      serverSockets.forEach(s => s.destroy())
+      server.close(() => resolve())
+    })
+    fs.rmSync(sockPath, { force: true })
+
+    await failed
+    await client.disconnect()
+  })
+})

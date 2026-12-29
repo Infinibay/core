@@ -155,7 +155,12 @@ export class BackupScheduler extends EventEmitter {
     this.schedules.set(schedule.id, schedule)
 
     if (schedule.enabled) {
-      this.startJob(schedule)
+      try {
+        this.startJob(schedule)
+      } catch (err) {
+        this.schedules.delete(schedule.id)
+        throw err
+      }
     }
 
     this.debug.log(`Schedule added: ${schedule.id} (${schedule.cronExpression})`)
@@ -178,11 +183,24 @@ export class BackupScheduler extends EventEmitter {
    * @param schedule - Updated schedule configuration.
    */
   updateSchedule (schedule: BackupSchedule): void {
+    const previous = this.schedules.get(schedule.id)
     this.stopJob(schedule.id)
     this.schedules.set(schedule.id, schedule)
 
     if (schedule.enabled) {
-      this.startJob(schedule)
+      try {
+        this.startJob(schedule)
+      } catch (err) {
+        if (previous) {
+          this.schedules.set(schedule.id, previous)
+          if (previous.enabled) {
+            try { this.startJob(previous) } catch { /* best effort */ }
+          }
+        } else {
+          this.schedules.delete(schedule.id)
+        }
+        throw err
+      }
     }
 
     this.debug.log(`Schedule updated: ${schedule.id}`)

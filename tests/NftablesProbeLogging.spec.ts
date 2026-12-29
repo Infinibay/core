@@ -101,7 +101,16 @@ describe('nft existence-probe log hygiene', () => {
     execMock.mockImplementation(async (_cmd: string, args: string[]) => {
       calls.push(args)
       if (args[0] === 'list') {
-        return 'chain forward {\n"infinization-dhcp-client-to-server"\n"infinization-dhcp-server-to-client"\n}'
+        const chain = args[4]
+        if (chain === 'forward') {
+          return 'chain forward {\n"infinization-dhcp-client-to-server"\n"infinization-dhcp-server-to-client"\n}'
+        }
+        if (chain === 'input') {
+          return 'chain input {\n"infinization-arp-in"\n"infinization-dhcp-in"\n}'
+        }
+        if (chain === 'output') {
+          return 'chain output {\n"infinization-arp-out"\n"infinization-dhcp-out"\n}'
+        }
       }
       return ''
     })

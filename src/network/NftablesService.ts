@@ -1199,6 +1199,7 @@ export class NftablesService {
       BASE_FORWARD_CHAIN
     ])
     try {
+      let insertedCount = 0
       const hasForwardDhcp = chainOutput !== null &&
         chainOutput.includes('infinization-dhcp-client-to-server') &&
         chainOutput.includes('infinization-dhcp-server-to-client')
@@ -1212,6 +1213,7 @@ export class NftablesService {
           'udp', 'sport', '68', 'udp', 'dport', '67', 'accept',
           'comment', '"infinization-dhcp-client-to-server"'
         ])
+        insertedCount++
         this.debug.log(`Added scoped DHCP client->server rule (iifname ${tapWildcard}, udp sport 68 dport 67)`)
 
         await this.exec([
@@ -1222,6 +1224,7 @@ export class NftablesService {
           'udp', 'sport', '67', 'udp', 'dport', '68', 'accept',
           'comment', '"infinization-dhcp-server-to-client"'
         ])
+        insertedCount++
         this.debug.log(`Added scoped DHCP server->client rule (oifname ${tapWildcard}, udp sport 67 dport 68)`)
       }
 
@@ -1238,6 +1241,7 @@ export class NftablesService {
           'iifname', tapWildcard, 'ether', 'type', 'arp', 'accept',
           'comment', '"infinization-arp-in"'
         ])
+        insertedCount++
       }
       if (inputOut !== null && !inputOut.includes('infinization-dhcp-in')) {
         await this.exec([
@@ -1247,6 +1251,7 @@ export class NftablesService {
           'iifname', tapWildcard, 'udp', 'sport', '68', 'udp', 'dport', '67', 'accept',
           'comment', '"infinization-dhcp-in"'
         ])
+        insertedCount++
       }
 
       const outputOut = await this.execProbe([
@@ -1262,6 +1267,7 @@ export class NftablesService {
           'oifname', tapWildcard, 'ether', 'type', 'arp', 'accept',
           'comment', '"infinization-arp-out"'
         ])
+        insertedCount++
       }
       if (outputOut !== null && !outputOut.includes('infinization-dhcp-out')) {
         await this.exec([
@@ -1271,9 +1277,14 @@ export class NftablesService {
           'oifname', tapWildcard, 'udp', 'sport', '67', 'udp', 'dport', '68', 'accept',
           'comment', '"infinization-dhcp-out"'
         ])
+        insertedCount++
       }
 
-      this.debug.log('Scoped DHCP and ARP allow rules added successfully')
+      if (insertedCount === 0) {
+        this.debug.log('Scoped DHCP and ARP allow rules already exist, skipping')
+      } else {
+        this.debug.log('Scoped DHCP and ARP allow rules added successfully')
+      }
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error)
       // Log but don't throw - DHCP rules are best-effort
