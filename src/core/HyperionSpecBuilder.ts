@@ -41,6 +41,52 @@ export type HyperionDiskFormat = 'hdi' | 'qcow2' | 'raw'
 
 export type HyperionBootDevice = 'disk' | 'cdrom' | 'network'
 
+export type HyperionGpuDriverMode = 'legacy' | 'helios-wddm'
+
+const ALLOWED_HYPERION_GPU_DRIVER_MODES: readonly string[] = [
+  'legacy',
+  'helios-wddm'
+]
+
+/**
+ * Resolves the opt-in Hyperion GPU driver mode (`'legacy' | 'helios-wddm'`).
+ *
+ * - Default is always `'legacy'` so existing VirtIO-VGA + IVSHMEM VMs stay 100% untouched.
+ * - Explicit `requestedMode` (`'legacy'` or `'helios-wddm'`) always wins.
+ * - When `requestedMode` is unset and `envFlag === '1'`, enables `'helios-wddm'`
+ *   ONLY for Windows guests (Linux guests remain `'legacy'`).
+ */
+export function resolveHyperionGpuDriverMode (
+  requestedMode?: HyperionGpuDriverMode,
+  osName?: string,
+  envFlag: string | undefined = process.env.INFINIBAY_HELIOS_WDDM
+): HyperionGpuDriverMode {
+  if (requestedMode !== undefined) {
+    return assertInEnum(
+      requestedMode,
+      ALLOWED_HYPERION_GPU_DRIVER_MODES,
+      'gpuDriverMode'
+    ) as HyperionGpuDriverMode
+  }
+  const isWindows = typeof osName === 'string' && osName.toLowerCase().includes('windows')
+  if (envFlag === '1' && isWindows) {
+    return 'helios-wddm'
+  }
+  return 'legacy'
+}
+
+declare module '../types/lifecycle.types' {
+  interface VMCreateConfig {
+    /** Opt-in Hyperion WDDM 2.x GPU mode (`'legacy'` default keeps VirtIO-VGA + IVSHMEM untouched). */
+    gpuDriverMode?: HyperionGpuDriverMode
+  }
+
+  interface VMStartConfig {
+    /** Opt-in Hyperion WDDM 2.x GPU mode override on start (`'legacy'` default). */
+    gpuDriverMode?: HyperionGpuDriverMode
+  }
+}
+
 export interface HyperionDiskSpec {
   id: string
   path: string
@@ -158,6 +204,8 @@ export interface HyperionVmSpec {
   enableAudio: boolean
   audio: HyperionAudioSpec
   display: HyperionDisplaySpec
+  gpuDriverMode?: HyperionGpuDriverMode
+  heliosIrqSocketPath?: string
   shmDevices: HyperionShmDeviceSpec[]
   vsock: HyperionVsockSpec
   usbRedirSockets: string[]
@@ -300,6 +348,7 @@ export class HyperionSpecBuilder {
         height: 1080,
         fbShmPath: path.join(fbDir, `${safeVmId}.fb`)
       },
+      gpuDriverMode: 'legacy',
       shmDevices: [],
       vsock: {
         enabled: false,
@@ -539,6 +588,26 @@ export class HyperionSpecBuilder {
     }
     if (options.fbShmPath) {
       this.spec.display.fbShmPath = assertSafePath(options.fbShmPath, 'display.fbShmPath')
+    }
+    return this
+  }
+
+  /**
+   * Configures opt-in Hyperion GPU driver mode (`'legacy' | 'helios-wddm'`).
+   * `'legacy'` keeps existing VirtIO-VGA + IVSHMEM 100% untouched.
+   * `'helios-wddm'` enables unified PCI `4859:0201` + optional `.helios-irq.sock` SCM_RIGHTS bridge.
+   */
+  setGpuDriverMode (mode: HyperionGpuDriverMode, irqSocketPath?: string): this {
+    const safeMode = assertInEnum(
+      mode,
+      ALLOWED_HYPERION_GPU_DRIVER_MODES,
+      'gpuDriverMode'
+    ) as HyperionGpuDriverMode
+    this.spec.gpuDriverMode = safeMode
+    if (safeMode === 'helios-wddm' && irqSocketPath) {
+      this.spec.heliosIrqSocketPath = assertSafePath(irqSocketPath, 'heliosIrqSocketPath')
+    } else {
+      delete this.spec.heliosIrqSocketPath
     }
     return this
   }

@@ -38,7 +38,7 @@ import { QMPClient } from './QMPClient'
 import { QemuCommandBuilder } from './QemuCommandBuilder'
 import { HyperionProcess } from './HyperionProcess'
 import { HyperionCtlClient } from './HyperionCtlClient'
-import { HyperionSpecBuilder } from './HyperionSpecBuilder'
+import { HyperionSpecBuilder, resolveHyperionGpuDriverMode, type HyperionGpuDriverMode } from './HyperionSpecBuilder'
 import type { VMControlClient, VMProcessHandle, HypervisorKind } from './HypervisorBackend'
 import { VmConfigValidator } from './VmConfigValidator'
 import { TapDeviceManager } from '../network/TapDeviceManager'
@@ -137,6 +137,8 @@ interface CleanupResources {
   infiniServiceSocketPath?: string
   /** Path to per-VM Helios ivshmem tmpfs file for cleanup */
   heliosShmPath?: string
+  /** Path to per-VM Helios WDDM SCM_RIGHTS IRQ socket (/run/hyperion/<vmId>.helios-irq.sock) */
+  heliosIrqSocketPath?: string
   /** VM ID registered with helios-host control API (:9454) for teardown */
   heliosRegisteredVmId?: string
 }
@@ -608,6 +610,18 @@ export class VMLifecycle {
           const effectiveDisplayPort = await this.findAvailableDisplayPort(validatedDisplayPort)
 
           const wantsSharedGpuForCreate = config.displayType === 'infinigpu' || config.gpuMode === 'shared'
+          const effectiveGpuDriverMode: HyperionGpuDriverMode = hypervisor === 'hyperion'
+            ? resolveHyperionGpuDriverMode(config.gpuDriverMode, config.os)
+            : 'legacy'
+          const heliosIrqSocketPath = (hypervisor === 'hyperion' && effectiveGpuDriverMode === 'helios-wddm')
+            ? this.resolveHeliosIrqSocketPath(vmId)
+            : undefined
+          if (heliosIrqSocketPath) {
+            resources.heliosIrqSocketPath = heliosIrqSocketPath
+            if (fs.existsSync(heliosIrqSocketPath)) {
+              this.safeUnlinkSocketOrFile(heliosIrqSocketPath, 'stale Helios IRQ socket')
+            }
+          }
           let heliosConfig: { shmPath: string; sizeMB: number; vsockCid: number } | undefined
           if (wantsSharedGpuForCreate && this.isHeliosEnabled()) {
             heliosConfig = this.resolveHeliosConfig(vmId, {
@@ -625,7 +639,10 @@ export class VMLifecycle {
               {
                 vramMinMb: config.gpuVramMinMb,
                 vramMaxMb: config.gpuVramMaxMb,
-                renderNode: config.gpuRenderNode
+                renderNode: config.gpuRenderNode,
+                ...(effectiveGpuDriverMode === 'helios-wddm'
+                  ? { irqSockPath: heliosIrqSocketPath, wddmMode: true }
+                  : {})
               }
             )
             resources.heliosRegisteredVmId = vmId
@@ -655,7 +672,9 @@ export class VMLifecycle {
             sharedFolder: config.sharedFolder,
             clientSharedFolder: config.clientSharedFolder,
             usbRedirSockets: config.usbRedirSockets,
-            helios: heliosConfig
+            helios: heliosConfig,
+            gpuDriverMode: effectiveGpuDriverMode,
+            heliosIrqSocketPath
           }
 
           if (hypervisor === 'hyperion') {
@@ -1472,7 +1491,20 @@ export class VMLifecycle {
         sharedFolder: config?.sharedFolder,
         clientSharedFolder: config?.clientSharedFolder,
         usbRedirSockets: config?.usbRedirSockets,
-        helios: undefined as { shmPath: string; sizeMB: number; vsockCid: number } | undefined
+        helios: undefined as { shmPath: string; sizeMB: number; vsockCid: number } | undefined,
+        gpuDriverMode: (startHypervisor === 'hyperion'
+          ? resolveHyperionGpuDriverMode(config?.gpuDriverMode, vmConfig.os)
+          : 'legacy') as HyperionGpuDriverMode,
+        heliosIrqSocketPath: undefined as string | undefined
+      }
+
+      if (startHypervisor === 'hyperion' && qemuBuildConfig.gpuDriverMode === 'helios-wddm') {
+        const irqSock = this.resolveHeliosIrqSocketPath(vmId)
+        qemuBuildConfig.heliosIrqSocketPath = irqSock
+        resources.heliosIrqSocketPath = irqSock
+        if (fs.existsSync(irqSock)) {
+          this.safeUnlinkSocketOrFile(irqSock, 'stale Helios IRQ socket')
+        }
       }
 
       // 13b. Prepare Helios ivshmem backing file & register VM with helios-host (:9454)
@@ -1494,7 +1526,10 @@ export class VMLifecycle {
           {
             vramMinMb: vmConfig.configuration?.gpuVramMinMb,
             vramMaxMb: vmConfig.configuration?.gpuVramMaxMb,
-            renderNode: vmConfig.configuration?.gpuRenderNode
+            renderNode: vmConfig.configuration?.gpuRenderNode,
+            ...(qemuBuildConfig.gpuDriverMode === 'helios-wddm'
+              ? { irqSockPath: qemuBuildConfig.heliosIrqSocketPath, wddmMode: true }
+              : {})
           }
         )
         resources.heliosRegisteredVmId = vmId
@@ -3387,6 +3422,8 @@ export class VMLifecycle {
       cpuPinningStrategy?: 'basic' | 'hybrid' | null
       usbRedirSockets?: string[] | null
       helios?: { shmPath: string; sizeMB: number; vsockCid: number } | null
+      gpuDriverMode?: HyperionGpuDriverMode | null
+      heliosIrqSocketPath?: string | null
     }
   ): HyperionSpecBuilder {
     if (config.gpuPciAddress) {
@@ -3559,6 +3596,13 @@ export class VMLifecycle {
     }
 
     const wantsSharedGpu = config.displayType === 'infinigpu' || config.gpuMode === 'shared'
+    const effectiveGpuDriverMode = vmOpts?.gpuDriverMode ?? resolveHyperionGpuDriverMode(config.gpuDriverMode, config.os)
+    if (effectiveGpuDriverMode === 'helios-wddm') {
+      const irqSockPath = vmOpts?.heliosIrqSocketPath ?? this.resolveHeliosIrqSocketPath(config.vmId)
+      builder.setGpuDriverMode('helios-wddm', irqSockPath)
+    } else {
+      builder.setGpuDriverMode('legacy')
+    }
     if (wantsSharedGpu && this.isHeliosEnabled()) {
       const heliosCfg = vmOpts?.helios ?? this.resolveHeliosConfig(config.vmId, {
         ramGB: config.ramGB,
@@ -3943,6 +3987,9 @@ export class VMLifecycle {
     if (resources.hyperionAudioPath) {
       this.safeUnlinkSocketOrFile(resources.hyperionAudioPath, 'Hyperion audio SHM')
     }
+    if (resources.heliosIrqSocketPath) {
+      this.safeUnlinkSocketOrFile(resources.heliosIrqSocketPath, 'Helios IRQ socket')
+    }
 
     // Remove installation ISO (temporary file)
     if (resources.installationIsoPath) {
@@ -4042,6 +4089,16 @@ export class VMLifecycle {
   }
 
   /**
+   * Computes the shared-volume Unix socket path for Helios WDDM SCM_RIGHTS doorbell/fence fd passing
+   * (`/run/hyperion/<vmId>.helios-irq.sock`).
+   */
+  private resolveHeliosIrqSocketPath (vmId: string): string {
+    const runDir = this.hyperionRunDir ?? getHyperionRunDir()
+    const safeVmId = path.basename(vmId).replace(/[^a-zA-Z0-9._-]/g, '_')
+    return path.join(runDir, `${safeVmId}.helios-irq.sock`)
+  }
+
+  /**
    * Best-effort registration of a VM with `helios-host`'s loopback control API (`:9454`).
    */
   private async registerVmWithHeliosHost (
@@ -4054,6 +4111,8 @@ export class VMLifecycle {
       vramMinMb?: number | null
       vramMaxMb?: number | null
       renderNode?: string | null
+      irqSockPath?: string
+      wddmMode?: boolean
     }
   ): Promise<void> {
     const baseUrl = (process.env.HELIOS_HOST_HTTP_URL ?? 'http://127.0.0.1:9454').replace(/\/+$/, '')
@@ -4088,6 +4147,12 @@ export class VMLifecycle {
           vsock_cid: vsockCid,
           ...(pciBus ? { pci_bus: pciBus } : {}),
           ...(gpuOptions?.renderNode ? { gpu_render_node: gpuOptions.renderNode } : {}),
+          ...(gpuOptions?.wddmMode
+            ? {
+                wddm_mode: true,
+                ...(gpuOptions.irqSockPath ? { irq_sock_path: gpuOptions.irqSockPath } : {})
+              }
+            : {}),
           vram_soft_mb: vramMinMb,
           vram_hard_mb: vramMaxMb,
           vram_min_mb: vramMinMb,
