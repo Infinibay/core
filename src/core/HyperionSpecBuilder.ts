@@ -160,6 +160,7 @@ export interface HyperionVmSpec {
   display: HyperionDisplaySpec
   shmDevices: HyperionShmDeviceSpec[]
   vsock: HyperionVsockSpec
+  usbRedirSockets: string[]
   ctlSocketPath: string
   pidfilePath: string
 }
@@ -304,6 +305,7 @@ export class HyperionSpecBuilder {
         enabled: false,
         cid: 0
       },
+      usbRedirSockets: [],
       ctlSocketPath: '',
       pidfilePath: ''
     }
@@ -573,6 +575,24 @@ export class HyperionSpecBuilder {
     this.spec.vsock = {
       enabled: true,
       cid
+    }
+    return this
+  }
+
+  setUsbRedirSockets (sockets: string[]): this {
+    this.spec.usbRedirSockets = sockets
+      .slice(0, 4)
+      .filter((s) => typeof s === 'string' && s.trim().length > 0)
+      .map((s, idx) => assertSafePath(s, `usbRedirSockets[${idx}]`))
+    return this
+  }
+
+  addUsbRedirChannel (socketPath: string, slot?: number): this {
+    const safeSock = assertSafePath(socketPath, `usbRedirSockets[${slot ?? this.spec.usbRedirSockets.length}]`)
+    if (slot !== undefined && Number.isInteger(slot) && slot >= 0 && slot < 4) {
+      this.spec.usbRedirSockets[slot] = safeSock
+    } else if (this.spec.usbRedirSockets.length < 4 && !this.spec.usbRedirSockets.includes(safeSock)) {
+      this.spec.usbRedirSockets.push(safeSock)
     }
     return this
   }

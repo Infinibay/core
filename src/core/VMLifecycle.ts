@@ -3385,6 +3385,7 @@ export class VMLifecycle {
       enableUsbTablet?: boolean | null
       enableNumaCtlPinning?: boolean | null
       cpuPinningStrategy?: 'basic' | 'hybrid' | null
+      usbRedirSockets?: string[] | null
       helios?: { shmPath: string; sizeMB: number; vsockCid: number } | null
     }
   ): HyperionSpecBuilder {
@@ -3531,6 +3532,31 @@ export class VMLifecycle {
     // so infinibay-agent can communicate over AF_VSOCK even without a shared GPU.
     const hyperionVsockCid = vmOpts?.helios?.vsockCid ?? this.deriveHeliosVsockCid(config.vmId)
     builder.setVsock(hyperionVsockCid)
+
+    // Real USB Redirection (xHCI 1.2 + usbredir 0.7 AF_UNIX slots 0..3)
+    const effectiveUsbDbusDir = process.env.INFINIGPU_DBUS_DIR || '/run/infinigpu-dbus'
+    const hyperionUsbRedirSockets =
+      config.usbRedirSockets ??
+      vmOpts?.usbRedirSockets ??
+      [
+        path.join(effectiveUsbDbusDir, `${config.vmId}-usb0.sock`),
+        path.join(effectiveUsbDbusDir, `${config.vmId}-usb1.sock`),
+        path.join(effectiveUsbDbusDir, `${config.vmId}-usb2.sock`),
+        path.join(effectiveUsbDbusDir, `${config.vmId}-usb3.sock`)
+      ]
+    if (hyperionUsbRedirSockets.length > 0) {
+      const cappedUsbSockets = hyperionUsbRedirSockets.slice(0, 4)
+      for (const sockPath of cappedUsbSockets) {
+        try {
+          fs.mkdirSync(path.dirname(sockPath), { recursive: true, mode: 0o777 })
+          try { fs.unlinkSync(sockPath) } catch { /* ignore stale socket */ }
+        } catch {
+          /* best effort; Hyperion will also create parent dir or skip cleanly */
+        }
+      }
+      builder.setUsbRedirSockets(cappedUsbSockets)
+      this.debug.log('info', `Hyperion USB redirection enabled (${cappedUsbSockets.length} slots): ${cappedUsbSockets.join(', ')}`)
+    }
 
     const wantsSharedGpu = config.displayType === 'infinigpu' || config.gpuMode === 'shared'
     if (wantsSharedGpu && this.isHeliosEnabled()) {
