@@ -49,17 +49,20 @@ const ALLOWED_HYPERION_GPU_DRIVER_MODES: readonly string[] = [
 ]
 
 /**
- * Resolves the opt-in Hyperion GPU driver mode (`'legacy' | 'helios-wddm'`).
+ * Resolves the effective Hyperion GPU driver mode (`'legacy' | 'helios-wddm'`).
  *
- * - Default is always `'legacy'` so existing VirtIO-VGA + IVSHMEM VMs stay 100% untouched.
  * - Explicit `requestedMode` (`'legacy'` or `'helios-wddm'`) always wins.
- * - When `requestedMode` is unset and `envFlag === '1'`, enables `'helios-wddm'`
- *   ONLY for Windows guests (Linux guests remain `'legacy'`).
+ * - Linux / non-Windows guests always remain `'legacy'` (unless explicitly overridden).
+ * - Windows guests with `sharedGpu === true` default to `'helios-wddm'` (Pure-Demantoid
+ *   WDDM 2.0 unified PCI `4859:0201`), unless opted out via `INFINIBAY_HELIOS_WDDM=0|false|legacy`.
+ * - Non-GPU Windows guests (`sharedGpu === false`) remain `'legacy'` unless opted in via
+ *   `INFINIBAY_HELIOS_WDDM=1|true`.
  */
 export function resolveHyperionGpuDriverMode (
   requestedMode?: HyperionGpuDriverMode,
   osName?: string,
-  envFlag: string | undefined = process.env.INFINIBAY_HELIOS_WDDM
+  envFlag: string | undefined = process.env.INFINIBAY_HELIOS_WDDM,
+  sharedGpu: boolean = false
 ): HyperionGpuDriverMode {
   if (requestedMode !== undefined) {
     return assertInEnum(
@@ -69,7 +72,17 @@ export function resolveHyperionGpuDriverMode (
     ) as HyperionGpuDriverMode
   }
   const isWindows = typeof osName === 'string' && osName.toLowerCase().includes('windows')
-  if (envFlag === '1' && isWindows) {
+  if (!isWindows) {
+    return 'legacy'
+  }
+  const normalizedEnv = envFlag?.trim().toLowerCase()
+  if (normalizedEnv === '0' || normalizedEnv === 'false' || normalizedEnv === 'legacy') {
+    return 'legacy'
+  }
+  if (normalizedEnv === '1' || normalizedEnv === 'true') {
+    return 'helios-wddm'
+  }
+  if (sharedGpu) {
     return 'helios-wddm'
   }
   return 'legacy'

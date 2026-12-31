@@ -610,8 +610,9 @@ export class VMLifecycle {
           const effectiveDisplayPort = await this.findAvailableDisplayPort(validatedDisplayPort)
 
           const wantsSharedGpuForCreate = config.displayType === 'infinigpu' || config.gpuMode === 'shared'
+          const isSharedGpuForWddm = config.gpuMode === 'shared'
           const effectiveGpuDriverMode: HyperionGpuDriverMode = hypervisor === 'hyperion'
-            ? resolveHyperionGpuDriverMode(config.gpuDriverMode, config.os)
+            ? resolveHyperionGpuDriverMode(config.gpuDriverMode, config.os, undefined, isSharedGpuForWddm)
             : 'legacy'
           const heliosIrqSocketPath = (hypervisor === 'hyperion' && effectiveGpuDriverMode === 'helios-wddm')
             ? this.resolveHeliosIrqSocketPath(vmId)
@@ -1493,7 +1494,7 @@ export class VMLifecycle {
         usbRedirSockets: config?.usbRedirSockets,
         helios: undefined as { shmPath: string; sizeMB: number; vsockCid: number } | undefined,
         gpuDriverMode: (startHypervisor === 'hyperion'
-          ? resolveHyperionGpuDriverMode(config?.gpuDriverMode, vmConfig.os)
+          ? resolveHyperionGpuDriverMode(config?.gpuDriverMode, vmConfig.os, undefined, createConfig.gpuMode === 'shared')
           : 'legacy') as HyperionGpuDriverMode,
         heliosIrqSocketPath: undefined as string | undefined
       }
@@ -3596,7 +3597,7 @@ export class VMLifecycle {
     }
 
     const wantsSharedGpu = config.displayType === 'infinigpu' || config.gpuMode === 'shared'
-    const effectiveGpuDriverMode = vmOpts?.gpuDriverMode ?? resolveHyperionGpuDriverMode(config.gpuDriverMode, config.os)
+    const effectiveGpuDriverMode = vmOpts?.gpuDriverMode ?? resolveHyperionGpuDriverMode(config.gpuDriverMode, config.os, undefined, config.gpuMode === 'shared')
     if (effectiveGpuDriverMode === 'helios-wddm') {
       const irqSockPath = vmOpts?.heliosIrqSocketPath ?? this.resolveHeliosIrqSocketPath(config.vmId)
       builder.setGpuDriverMode('helios-wddm', irqSockPath)
@@ -4157,7 +4158,7 @@ export class VMLifecycle {
           vram_hard_mb: vramMaxMb,
           vram_min_mb: vramMinMb,
           vram_max_mb: vramMaxMb,
-          queues: 12,
+          queues: gpuOptions?.wddmMode ? 48 : 12,
           service_class: 'interactive'
         })
       })

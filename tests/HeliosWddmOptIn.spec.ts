@@ -7,7 +7,7 @@ import {
 } from '../src/core/HyperionSpecBuilder'
 import { VMLifecycle } from '../src/core/VMLifecycle'
 
-describe('Helios WDDM 2.x opt-in wiring (HYP-08 / INT-02)', () => {
+describe('Helios WDDM 2.x default & override wiring (HYP-08 / INT-02)', () => {
   let tmpDir: string
   const origWddmEnv = process.env.INFINIBAY_HELIOS_WDDM
   const origHeliosEnv = process.env.INFINIGPU_HELIOS_ENABLED
@@ -32,7 +32,7 @@ describe('Helios WDDM 2.x opt-in wiring (HYP-08 / INT-02)', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
 
-  it('defaults HyperionSpecBuilder to gpuDriverMode="legacy" and omits heliosIrqSocketPath', () => {
+  it('defaults bare HyperionSpecBuilder to gpuDriverMode="legacy" and omits heliosIrqSocketPath', () => {
     const builder = new HyperionSpecBuilder({
       vmId: 'vm-win-legacy',
       name: 'Win11 Legacy',
@@ -47,7 +47,7 @@ describe('Helios WDDM 2.x opt-in wiring (HYP-08 / INT-02)', () => {
     expect(spec.heliosIrqSocketPath).toBeUndefined()
   })
 
-  it('supports opt-in setGpuDriverMode("helios-wddm", irqSocketPath) and rejects invalid modes', () => {
+  it('supports setGpuDriverMode("helios-wddm", irqSocketPath) and rejects invalid modes', () => {
     const builder = new HyperionSpecBuilder({
       vmId: 'vm-win-wddm',
       name: 'Win11 WDDM',
@@ -72,17 +72,30 @@ describe('Helios WDDM 2.x opt-in wiring (HYP-08 / INT-02)', () => {
     expect(() => builder.setGpuDriverMode('invalid-mode' as never)).toThrow(/gpuDriverMode/i)
   })
 
-  it('resolveHyperionGpuDriverMode enables helios-wddm via INFINIBAY_HELIOS_WDDM=1 ONLY for Windows guests unless explicit', () => {
-    expect(resolveHyperionGpuDriverMode(undefined, 'windows11', undefined)).toBe('legacy')
-    expect(resolveHyperionGpuDriverMode(undefined, 'windows11', '0')).toBe('legacy')
-    expect(resolveHyperionGpuDriverMode(undefined, 'windows11', '1')).toBe('helios-wddm')
-    expect(resolveHyperionGpuDriverMode(undefined, 'ubuntu-24.04', '1')).toBe('legacy')
-    // Explicit overrides win over env flag
-    expect(resolveHyperionGpuDriverMode('legacy', 'windows11', '1')).toBe('legacy')
-    expect(resolveHyperionGpuDriverMode('helios-wddm', 'ubuntu-24.04', undefined)).toBe('helios-wddm')
+  it('resolveHyperionGpuDriverMode defaults Windows shared-GPU VMs to helios-wddm while leaving Linux/non-GPU/explicit legacy untouched', () => {
+    // Non-GPU Windows stays legacy unless env opt-in
+    expect(resolveHyperionGpuDriverMode(undefined, 'windows11', undefined, false)).toBe('legacy')
+    expect(resolveHyperionGpuDriverMode(undefined, 'windows11', '0', false)).toBe('legacy')
+    expect(resolveHyperionGpuDriverMode(undefined, 'windows11', '1', false)).toBe('helios-wddm')
+
+    // Shared-GPU Windows defaults to helios-wddm; INFINIBAY_HELIOS_WDDM=0/false/legacy opts out
+    expect(resolveHyperionGpuDriverMode(undefined, 'windows11', undefined, true)).toBe('helios-wddm')
+    expect(resolveHyperionGpuDriverMode(undefined, 'windows10', undefined, true)).toBe('helios-wddm')
+    expect(resolveHyperionGpuDriverMode(undefined, 'windows11', '0', true)).toBe('legacy')
+    expect(resolveHyperionGpuDriverMode(undefined, 'windows11', 'false', true)).toBe('legacy')
+    expect(resolveHyperionGpuDriverMode(undefined, 'windows11', 'legacy', true)).toBe('legacy')
+
+    // Linux guests ALWAYS stay legacy unless explicitly overridden
+    expect(resolveHyperionGpuDriverMode(undefined, 'ubuntu-24.04', undefined, true)).toBe('legacy')
+    expect(resolveHyperionGpuDriverMode(undefined, 'ubuntu-24.04', '1', true)).toBe('legacy')
+    expect(resolveHyperionGpuDriverMode(undefined, 'fedora-45', undefined, true)).toBe('legacy')
+
+    // Explicit overrides always win
+    expect(resolveHyperionGpuDriverMode('legacy', 'windows11', '1', true)).toBe('legacy')
+    expect(resolveHyperionGpuDriverMode('helios-wddm', 'ubuntu-24.04', '0', false)).toBe('helios-wddm')
   })
 
-  it('VMLifecycle.buildHyperionSpec threads gpuDriverMode and heliosIrqSocketPath for helios-wddm while leaving legacy/Linux untouched', () => {
+  it('VMLifecycle.buildHyperionSpec defaults Windows shared-GPU VMs to helios-wddm while honoring legacy override and leaving non-GPU/Linux untouched', () => {
     process.env.INFINIGPU_HELIOS_ENABLED = 'true'
     const runDir = path.join(tmpDir, 'run-hyperion')
     fs.mkdirSync(runDir, { recursive: true })
@@ -102,12 +115,12 @@ describe('Helios WDDM 2.x opt-in wiring (HYP-08 / INT-02)', () => {
       buildHyperionSpec: (...args: unknown[]) => HyperionSpecBuilder
     }).buildHyperionSpec.bind(lifecycle)
 
-    // 1. Default legacy Windows VM
-    const legacyBuilder = buildSpec(
+    // 1. Windows shared-GPU VM defaults to helios-wddm automatically (no env flag needed)
+    const defaultWddmBuilder = buildSpec(
       {
-        vmId: 'vm-leg-1',
-        name: 'WinLegacy',
-        internalName: 'vm-leg-1',
+        vmId: 'vm-win-shared',
+        name: 'WinShared',
+        internalName: 'vm-win-shared',
         os: 'windows11',
         cpuCores: 4,
         ramGB: 8,
@@ -118,22 +131,25 @@ describe('Helios WDDM 2.x opt-in wiring (HYP-08 / INT-02)', () => {
         gpuMode: 'shared'
       },
       [diskPath],
-      path.join(runDir, 'vm-leg-1.ctl'),
-      path.join(tmpDir, 'pids', 'vm-leg-1.pid'),
+      path.join(runDir, 'vm-win-shared.ctl'),
+      path.join(tmpDir, 'pids', 'vm-win-shared.pid'),
       'tap0',
       '52:54:00:00:00:01',
-      { helios: { shmPath: '/dev/shm/helios/vm-leg-1.shm', sizeMB: 512, vsockCid: 120 } }
+      { helios: { shmPath: '/dev/shm/helios/vm-win-shared.shm', sizeMB: 512, vsockCid: 120 } }
     )
-    const legacySpec = legacyBuilder.buildSpec()
-    expect(legacySpec.gpuDriverMode).toBe('legacy')
-    expect(legacySpec.heliosIrqSocketPath).toBeUndefined()
+    const defaultWddmSpec = defaultWddmBuilder.buildSpec()
+    expect(defaultWddmSpec.gpuDriverMode).toBe('helios-wddm')
+    expect(defaultWddmSpec.heliosIrqSocketPath).toBe(path.join(runDir, 'vm-win-shared.helios-irq.sock'))
+    expect(defaultWddmSpec.shmDevices).toEqual([
+      { id: 'shm0', path: '/dev/shm/helios/vm-win-shared.shm', sizeMB: 512 }
+    ])
 
-    // 2. Opt-in helios-wddm Windows VM
-    const wddmBuilder = buildSpec(
+    // 2. Explicit 'legacy' override disables WDDM cleanly even on Windows shared-GPU
+    const explicitLegacyBuilder = buildSpec(
       {
-        vmId: 'vm-wddm-1',
-        name: 'WinWddm',
-        internalName: 'vm-wddm-1',
+        vmId: 'vm-win-legacy-override',
+        name: 'WinLegacyOverride',
+        internalName: 'vm-win-legacy-override',
         os: 'windows11',
         cpuCores: 4,
         ramGB: 8,
@@ -142,27 +158,45 @@ describe('Helios WDDM 2.x opt-in wiring (HYP-08 / INT-02)', () => {
         displayType: 'infinigpu',
         displayPort: 5901,
         gpuMode: 'shared',
-        gpuDriverMode: 'helios-wddm'
+        gpuDriverMode: 'legacy'
       },
       [diskPath],
-      path.join(runDir, 'vm-wddm-1.ctl'),
-      path.join(tmpDir, 'pids', 'vm-wddm-1.pid'),
+      path.join(runDir, 'vm-win-legacy-override.ctl'),
+      path.join(tmpDir, 'pids', 'vm-win-legacy-override.pid'),
       'tap1',
       '52:54:00:00:00:02',
-      {
-        helios: { shmPath: '/dev/shm/helios/vm-wddm-1.shm', sizeMB: 512, vsockCid: 121 },
-        gpuDriverMode: 'helios-wddm',
-        heliosIrqSocketPath: path.join(runDir, 'vm-wddm-1.helios-irq.sock')
-      }
+      { helios: { shmPath: '/dev/shm/helios/vm-win-legacy-override.shm', sizeMB: 512, vsockCid: 121 } }
     )
-    const wddmSpec = wddmBuilder.buildSpec()
-    expect(wddmSpec.gpuDriverMode).toBe('helios-wddm')
-    expect(wddmSpec.heliosIrqSocketPath).toBe(path.join(runDir, 'vm-wddm-1.helios-irq.sock'))
-    expect(wddmSpec.shmDevices).toEqual([
-      { id: 'shm0', path: '/dev/shm/helios/vm-wddm-1.shm', sizeMB: 512 }
-    ])
+    const explicitLegacySpec = explicitLegacyBuilder.buildSpec()
+    expect(explicitLegacySpec.gpuDriverMode).toBe('legacy')
+    expect(explicitLegacySpec.heliosIrqSocketPath).toBeUndefined()
 
-    // 3. INFINIBAY_HELIOS_WDDM=1 keeps Linux VM in legacy mode
+    // 3. Non-GPU Windows VM (gpuMode='none') stays legacy
+    const nonGpuWinBuilder = buildSpec(
+      {
+        vmId: 'vm-win-nogpu',
+        name: 'WinNoGpu',
+        internalName: 'vm-win-nogpu',
+        os: 'windows11',
+        cpuCores: 4,
+        ramGB: 8,
+        disks: [{ sizeGB: 40, format: 'raw' }],
+        bridge: 'virbr0',
+        displayType: 'infinigpu',
+        displayPort: 5901,
+        gpuMode: 'none'
+      },
+      [diskPath],
+      path.join(runDir, 'vm-win-nogpu.ctl'),
+      path.join(tmpDir, 'pids', 'vm-win-nogpu.pid'),
+      'tap2',
+      '52:54:00:00:00:03',
+      {}
+    )
+    expect(nonGpuWinBuilder.buildSpec().gpuDriverMode).toBe('legacy')
+    expect(nonGpuWinBuilder.buildSpec().heliosIrqSocketPath).toBeUndefined()
+
+    // 4. Linux shared-GPU VM stays legacy even with INFINIBAY_HELIOS_WDDM=1
     process.env.INFINIBAY_HELIOS_WDDM = '1'
     const linuxBuilder = buildSpec(
       {
@@ -181,15 +215,15 @@ describe('Helios WDDM 2.x opt-in wiring (HYP-08 / INT-02)', () => {
       [diskPath],
       path.join(runDir, 'vm-linux-1.ctl'),
       path.join(tmpDir, 'pids', 'vm-linux-1.pid'),
-      'tap2',
-      '52:54:00:00:00:03',
+      'tap3',
+      '52:54:00:00:00:04',
       { helios: { shmPath: '/dev/shm/helios/vm-linux-1.shm', sizeMB: 512, vsockCid: 122 } }
     )
     expect(linuxBuilder.buildSpec().gpuDriverMode).toBe('legacy')
     expect(linuxBuilder.buildSpec().heliosIrqSocketPath).toBeUndefined()
   })
 
-  it('registerVmWithHeliosHost includes irq_sock_path and wddm_mode=true ONLY in helios-wddm mode', async () => {
+  it('registerVmWithHeliosHost includes irq_sock_path, wddm_mode=true, and queues=48 ONLY in helios-wddm mode', async () => {
     const lifecycle = new VMLifecycle({} as never, {} as never, undefined, {
       diskDir: path.join(tmpDir, 'disks'),
       qmpSocketDir: path.join(tmpDir, 'sockets'),
@@ -224,7 +258,9 @@ describe('Helios WDDM 2.x opt-in wiring (HYP-08 / INT-02)', () => {
     expect(sentBodies).toHaveLength(2)
     expect(sentBodies[0].wddm_mode).toBeUndefined()
     expect(sentBodies[0].irq_sock_path).toBeUndefined()
+    expect(sentBodies[0].queues).toBe(12)
     expect(sentBodies[1].wddm_mode).toBe(true)
     expect(sentBodies[1].irq_sock_path).toBe('/run/hyperion/vm-wddm.helios-irq.sock')
+    expect(sentBodies[1].queues).toBe(48)
   })
 })
