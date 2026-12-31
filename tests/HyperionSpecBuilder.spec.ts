@@ -316,4 +316,63 @@ describe('HyperionSpecBuilder', () => {
     expect(spec.network.quota?.totalLimitBytes).toBe(25_000_000_000)
     expect(spec.network.rateLimits?.maxSynPps).toBe(500)
   })
+
+  it('wires config.extraCdroms in VMLifecycle.buildHyperionSpec in exact cdrom0/cdrom1/cdrom2 order and ignores missing paths', () => {
+    const { VMLifecycle } = require('../src/core/VMLifecycle') as typeof import('../src/core/VMLifecycle')
+    const baseIso = path.join(tmpDir, 'windows11.iso')
+    const seedIso = path.join(tmpDir, 'win-seed.iso')
+    const virtioIso = path.join(tmpDir, 'virtio-win.iso')
+    const diskPath = path.join(tmpDir, 'win11.hdi')
+    fs.writeFileSync(baseIso, 'ISO0')
+    fs.writeFileSync(seedIso, 'SEED1')
+    fs.writeFileSync(virtioIso, 'VIRTIO2')
+    fs.writeFileSync(diskPath, Buffer.alloc(512, 0))
+
+    const lifecycle = new VMLifecycle({} as never, {} as never, undefined, {
+      diskDir: tmpDir,
+      qmpSocketDir: tmpDir,
+      pidfileDir: tmpDir,
+      hypervisor: 'hyperion'
+    })
+
+    const buildHyperionSpec = (lifecycle as unknown as {
+      buildHyperionSpec: (
+        config: Record<string, unknown>,
+        diskPaths: string[],
+        ctlSocketPath: string,
+        pidFilePath: string,
+        tapDevice: string,
+        macAddress: string
+      ) => HyperionSpecBuilder
+    }).buildHyperionSpec.bind(lifecycle)
+
+    const builder = buildHyperionSpec(
+      {
+        vmId: 'vm-win-extra-cd',
+        name: 'Win11',
+        internalName: 'win11-extra-cd',
+        os: 'windows11',
+        cpuCores: 4,
+        ramGB: 8,
+        disks: [{ name: 'main', sizeGB: 50, format: 'raw' }],
+        isoPath: baseIso,
+        extraCdroms: [seedIso, path.join(tmpDir, 'nonexistent.iso')],
+        virtioDriversIso: virtioIso,
+        displayType: 'infinigpu'
+      },
+      [diskPath],
+      path.join(tmpDir, 'win11.ctl'),
+      path.join(tmpDir, 'win11.pid'),
+      'vnet-test0',
+      '52:54:00:11:22:33'
+    )
+
+    const spec = builder.buildSpec()
+    expect(spec.cdroms).toEqual([
+      { id: 'cdrom0', path: baseIso, readonly: true },
+      { id: 'cdrom1', path: seedIso, readonly: true },
+      { id: 'cdrom2', path: virtioIso, readonly: true }
+    ])
+    expect(spec.bootOnce).toBe('cdrom')
+  })
 })

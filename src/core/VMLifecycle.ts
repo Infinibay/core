@@ -3335,6 +3335,16 @@ export class VMLifecycle {
       })
     }
 
+    // Additional read-only CD-ROMs (e.g. untouched base OS ISO alongside a secondary seed ISO)
+    if (Array.isArray(config.extraCdroms)) {
+      for (const extraIso of config.extraCdroms) {
+        if (extraIso && fs.existsSync(extraIso)) {
+          builder.addSecondCdrom(extraIso)
+          this.debug.log('info', `Extra CD-ROM ISO mounted: ${extraIso}`)
+        }
+      }
+    }
+
     // VirtIO drivers ISO (secondary CD-ROM for Windows)
     const virtioDriversIso = config.virtioDriversIso ?? qemuConfig?.virtioDriversIso
     if (virtioDriversIso) {
@@ -3520,6 +3530,14 @@ export class VMLifecycle {
       builder.setBootOrder(['c'], { once: 'd' })
     } else {
       builder.setBootOrder(['c'])
+    }
+
+    if (Array.isArray(config.extraCdroms)) {
+      for (const extraIso of config.extraCdroms) {
+        if (extraIso && fs.existsSync(extraIso)) {
+          builder.addSecondCdrom(extraIso)
+        }
+      }
     }
 
     const virtioDriversIso = config.virtioDriversIso ?? vmOpts?.virtioDriversIso

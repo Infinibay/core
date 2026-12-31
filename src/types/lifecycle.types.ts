@@ -423,6 +423,13 @@ export interface VMCreateConfig {
   virtioDriversIso?: string
 
   /**
+   * Additional read-only CD-ROM ISO paths mounted after the primary `isoPath`
+   * (e.g. untouched base OS ISO mounted as `cdrom1` when `isoPath` is a small
+   * bootable unattended seed ISO on `cdrom0`).
+   */
+  extraCdroms?: string[]
+
+  /**
    * Enable Intel HDA audio device for sound output.
    *
    * Adds an Intel High Definition Audio controller with a duplex codec.
