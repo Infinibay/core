@@ -572,6 +572,7 @@ export class VMLifecycle {
       // stranded. Mirrors start()'s 'off'->'starting' optimistic transition.
       await this.prisma.updateMachineStatus(vmId, 'starting')
       this.debug.log(`VM ${vmId} status set to 'starting' before QEMU spawn (H3 orphan-scan guard)`)
+      this.emitEvent('machines', 'update', vmId, { status: 'starting' })
 
       // Heal the SPICE/VNC bind address BEFORE building the QEMU command. The
       // installer VM launches HERE in create() (not start()), so without this a
@@ -2013,7 +2014,7 @@ export class VMLifecycle {
       await this.prisma.updateMachineStatus(vmId, 'off', {
         onlyIfNotIn: [
           'error',
-          'moving', 'deleting', 'rebuilding',
+          'building', 'moving', 'deleting', 'rebuilding',
           'backing_up', 'restoring', 'snapshotting', 'capturing'
         ]
       })

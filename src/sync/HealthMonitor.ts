@@ -55,7 +55,7 @@ export type HealthMonitorOptions = Partial<HealthMonitorConfig> & {
 
 /** DB statuses that the startup reconcile pass owns; the orphan scanner must NOT
  *  act on a VM in one of these (a still-booting VM looks like an orphan). */
-const TRANSIENT_STATUSES = new Set(['starting', 'powering_off_update', 'rebuilding'])
+const TRANSIENT_STATUSES = new Set(['building', 'starting', 'powering_off_update', 'rebuilding'])
 
 /**
  * Default configuration for HealthMonitor
@@ -656,7 +656,7 @@ export class HealthMonitor extends EventEmitter {
    * running). Invoke once at startup BEFORE attachToRunningVMs.
    */
   public async reconcileTransientStates (
-    statuses: string[] = ['starting', 'powering_off_update', 'rebuilding']
+    statuses: string[] = ['building', 'starting', 'powering_off_update', 'rebuilding']
   ): Promise<ReconcileSummary> {
     const timestamp = new Date()
     const results: ReconcileResult[] = []
@@ -741,12 +741,19 @@ export class HealthMonitor extends EventEmitter {
             }
           }
 
-          if (previousStatus === 'rebuilding') {
+          if (previousStatus === 'rebuilding' || previousStatus === 'building') {
             await this.db.clearVolatileMachineConfiguration(vm.id)
             await this.db.updateMachineStatus(vm.id, 'error')
             resetToError.push(vm.id)
-            results.push({ vmId: vm.id, previousStatus, pid, pidAlive, action: 'reset_error', reason: 'crash during rebuild' })
-            this.debug.log('warn', `Reconcile: VM ${vm.id} stuck 'rebuilding' with no live PID -> 'error'`)
+            results.push({
+              vmId: vm.id,
+              previousStatus,
+              pid,
+              pidAlive,
+              action: 'reset_error',
+              reason: previousStatus === 'building' ? 'crash during build' : 'crash during rebuild'
+            })
+            this.debug.log('warn', `Reconcile: VM ${vm.id} stuck '${previousStatus}' with no live PID -> 'error'`)
             return
           }
 
