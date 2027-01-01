@@ -46,6 +46,7 @@ export interface RunningVMRecord {
    * round-trip to getMachineInternalName.
    */
   internalName: string
+  updatedAt?: Date | string | null
   MachineConfiguration: MachineConfigurationRecord | null
 }
 

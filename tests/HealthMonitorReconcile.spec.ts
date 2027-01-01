@@ -99,6 +99,37 @@ describe('HealthMonitor.reconcileTransientStates', () => {
     expect(s.resetToError).toEqual(['vm1'])
   })
 
+  it("skips a freshly created 'building' VM (no live pid yet, within 30s grace window) instead of failing it", async () => {
+    const freshVm = {
+      ...vm('vm-fresh', 'building', null),
+      updatedAt: new Date()
+    } as unknown as RunningVMRecord
+    const db = makeDb({
+      findMachinesByStatuses: jest.fn().mockResolvedValue([freshVm])
+    })
+    const m = monitor(db)
+
+    const s = await m.reconcileTransientStates()
+    expect(db.updateMachineStatus).not.toHaveBeenCalled()
+    expect(s.resetToError).toEqual([])
+    expect(s.skipped).toEqual(['vm-fresh'])
+  })
+
+  it("marks an aged 'building' VM (no live pid, past 30s grace window) as 'error'", async () => {
+    const staleVm = {
+      ...vm('vm-stale', 'building', null),
+      updatedAt: new Date(Date.now() - 60_000)
+    } as unknown as RunningVMRecord
+    const db = makeDb({
+      findMachinesByStatuses: jest.fn().mockResolvedValue([staleVm])
+    })
+    const m = monitor(db)
+
+    const s = await m.reconcileTransientStates()
+    expect(db.updateMachineStatus).toHaveBeenCalledWith('vm-stale', 'error')
+    expect(s.resetToError).toEqual(['vm-stale'])
+  })
+
   it('no transient VMs -> no writes', async () => {
     const db = makeDb()
     const m = monitor(db)

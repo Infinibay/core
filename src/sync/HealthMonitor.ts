@@ -742,6 +742,24 @@ export class HealthMonitor extends EventEmitter {
           }
 
           if (previousStatus === 'rebuilding' || previousStatus === 'building') {
+            // Grace window: if lazy startup reconcile runs concurrently with an active
+            // CreateMachineServiceV2 call (< 30s old, before qemuPid is written), skip
+            // instead of falsely flipping the newly-created VM to 'error'.
+            const updatedMs = vm.updatedAt ? new Date(vm.updatedAt).getTime() : NaN
+            const ageMs = Number.isFinite(updatedMs) ? Date.now() - updatedMs : Number.POSITIVE_INFINITY
+            if (pid === null && ageMs >= 0 && ageMs < 30_000) {
+              skipped.push(vm.id)
+              results.push({
+                vmId: vm.id,
+                previousStatus,
+                pid,
+                pidAlive,
+                action: 'skipped',
+                reason: `fresh ${previousStatus} VM (${Math.round(ageMs)}ms old) within startup grace window`
+              })
+              this.debug.log('info', `Reconcile: VM ${vm.id} (${previousStatus}, ${Math.round(ageMs)}ms old) within grace window — skipping`)
+              return
+            }
             await this.db.clearVolatileMachineConfiguration(vm.id)
             await this.db.updateMachineStatus(vm.id, 'error')
             resetToError.push(vm.id)

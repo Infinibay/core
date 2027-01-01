@@ -527,6 +527,7 @@ export class PrismaAdapter implements DatabaseAdapter {
         id: machine.id,
         status: machine.status,
         internalName: machine.internalName ?? '',
+        updatedAt: machine.updatedAt,
         MachineConfiguration: machine.configuration
           ? {
               qemuPid: machine.configuration.qemuPid,
@@ -574,6 +575,7 @@ export class PrismaAdapter implements DatabaseAdapter {
         id: machine.id,
         status: machine.status,
         internalName: machine.internalName ?? '',
+        updatedAt: machine.updatedAt,
         MachineConfiguration: machine.configuration
           ? {
               qemuPid: machine.configuration.qemuPid,
